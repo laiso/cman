@@ -53,10 +53,10 @@ def test_get_first_message_title_skips_claude_control_messages():
                 }),
                 json.dumps({
                     "type": "user",
-                    "message": {"content": "Design Pi extension support"},
+                    "message": {"content": "Design session search"},
                 }),
             ]) + "\n",
             encoding="utf-8",
         )
 
-        assert get_first_message_title(path) == "Design Pi extension support"
+        assert get_first_message_title(path) == "Design session search"

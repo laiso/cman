@@ -1,0 +1,90 @@
+{
+  "claude | assistant record, message | session is not found": {
+    "cases": 40,
+    "digest": "f9f7977020ab"
+  },
+  "claude | assistant record, message.content.0.text | session is not found": {
+    "cases": 25,
+    "digest": "f1abc4d98d16"
+  },
+  "claude | byte that is not UTF-8 | session is not found": {
+    "cases": 1280,
+    "digest": "39c7b50c9ead"
+  },
+  "claude | line cut inside a character | session is not found": {
+    "cases": 20,
+    "digest": "32be61797da7"
+  },
+  "claude | matching text with half an emoji (high surrogate) | command prints no results": {
+    "cases": 1,
+    "digest": "7265f2aceac1"
+  },
+  "claude | matching text with half an emoji (low surrogate) | command prints no results": {
+    "cases": 1,
+    "digest": "7265f2aceac1"
+  },
+  "claude | nesting too deep for Python | session is not found": {
+    "cases": 5,
+    "digest": "8600914680c3"
+  },
+  "claude | number too long for Python | session is not found": {
+    "cases": 5,
+    "digest": "7f1ba721e4fc"
+  },
+  "claude | user record, cwd | result is different": {
+    "cases": 5,
+    "digest": "23b8a91e0ff2"
+  },
+  "claude | user record, message | session is not found": {
+    "cases": 32,
+    "digest": "6750b25aab9b"
+  },
+  "claude | whole line is not an object | session is not found": {
+    "cases": 210,
+    "digest": "5c85c89b42b2"
+  },
+  "codex | byte that is not UTF-8 | session is not found": {
+    "cases": 1280,
+    "digest": "39c7b50c9ead"
+  },
+  "codex | line cut inside a character | session is not found": {
+    "cases": 20,
+    "digest": "a5690b81d4b7"
+  },
+  "codex | matching text with half an emoji (high surrogate) | command prints no results": {
+    "cases": 1,
+    "digest": "7265f2aceac1"
+  },
+  "codex | matching text with half an emoji (low surrogate) | command prints no results": {
+    "cases": 1,
+    "digest": "7265f2aceac1"
+  },
+  "codex | message record, content.0.type | session is not found": {
+    "cases": 20,
+    "digest": "241f858fe9f2"
+  },
+  "codex | message record, role | session is not found": {
+    "cases": 20,
+    "digest": "171ffe2fe920"
+  },
+  "codex | nesting too deep for Python | session is not found": {
+    "cases": 5,
+    "digest": "8600914680c3"
+  },
+  "codex | number too long for Python | session is not found": {
+    "cases": 5,
+    "digest": "7f1ba721e4fc"
+  },
+  "codex | response_item record, payload.content.0.type | session is not found": {
+    "cases": 20,
+    "digest": "32b04f26a094"
+  },
+  "codex | response_item record, payload.role | session is not found": {
+    "cases": 20,
+    "digest": "2166a215613e"
+  },
+  "codex | whole line is not an object | session is not found": {
+    "cases": 170,
+    "digest": "47d620c88d47"
+  }
+}

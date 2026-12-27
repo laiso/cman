@@ -5,8 +5,9 @@ import json
 import os
 import shlex
 from sanitize import shell_cd_command, resume_command, strip_unsafe_terminal
-from scan import iter_jsonl_files
+from scan import iter_jsonl_files, present
 from path_guard import ensure_allowed_path
+from cli_args import MAX_LIST, bounded_int, is_in_project
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -97,6 +98,8 @@ def get_first_message_title(file: Path) -> str:
                                         return title
                 except (json.JSONDecodeError, KeyError):
                     continue
+    except OSError:
+        raise
     except Exception:
         pass
     return "(no messages)"
@@ -140,11 +143,12 @@ def list_sessions(
     limit: int = 50,
     exclude_subagents: bool = False,
     since: str | None = None,
+    project: str | Path | None = None,
 ):
     if project_dir is None:
         project_dir = claude_projects_dir()
 
-    if not project_dir.exists():
+    if not present(project_dir):
         raise FileNotFoundError(f"Projects directory not found: {project_dir}")
 
     jsonl_files = list(iter_jsonl_files(project_dir))
@@ -163,9 +167,15 @@ def list_sessions(
         for future in as_completed(future_to_file):
             try:
                 sessions.append(future.result())
+            except FileNotFoundError:  # Removed during the scan.
+                continue
+            except OSError:
+                raise
             except Exception:
                 pass
 
+    if project is not None:
+        sessions = [s for s in sessions if is_in_project(s["cwd"], project)]
     sessions.sort(key=lambda x: x["mtime"], reverse=True)
     return sessions[:limit]
 
@@ -173,7 +183,7 @@ def list_sessions(
 def main():
     parser = argparse.ArgumentParser(description="List Claude sessions")
     parser.add_argument(
-        "-n", "--limit", type=int, default=50, help="Number of sessions to show"
+        "-n", "--limit", type=bounded_int(1, MAX_LIST), default=50, help="Number of sessions to show"
     )
     parser.add_argument("--path", type=str, help="Projects directory path")
     parser.add_argument(
@@ -186,16 +196,25 @@ def main():
         "--since",
         help="Only show sessions modified since 'today', 'yesterday', YYYY-MM-DD, or YYYY-MM-DD HH:MM:SS",
     )
+    parser.add_argument(
+        "--current-project",
+        action="store_true",
+        help="Only show sessions started in the working directory or below it",
+    )
     args = parser.parse_args()
 
     project_dir = ensure_allowed_path(args.path, [claude_projects_dir()], "path") if args.path else None
 
     try:
+        if project_dir is None and not present(claude_projects_dir()):
+            print("No Claude sessions found")
+            return 0
         sessions = list_sessions(
             project_dir,
             args.limit,
             exclude_subagents=args.exclude_subagents,
             since=args.since,
+            project=Path.cwd() if args.current_project else None,
         )
 
         if args.quiet:

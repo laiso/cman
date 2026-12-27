@@ -11,9 +11,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from grep import _all_tokens_match, _extract_snippet, _tokenize_query
+from cli_args import MAX_LIST, MAX_MATCHES, bounded_int, is_in_project
 from path_guard import ensure_allowed_path
 from sanitize import display_path, shell_cd_command, resume_command, strip_unsafe_terminal
-from scan import iter_jsonl_files
+from scan import iter_jsonl_files, read_error
 from sessions import get_relative_time, parse_since
 
 
@@ -44,8 +45,7 @@ def codex_session_dirs() -> list[Path]:
 def iter_codex_session_files(path: Path | None = None):
     roots = [path] if path else codex_session_dirs()
     for root in roots:
-        if root.exists():
-            yield from iter_jsonl_files(root)
+        yield from iter_jsonl_files(root)
 
 
 def _read_session_meta(file_path: Path) -> dict:
@@ -61,6 +61,8 @@ def _read_session_meta(file_path: Path) -> dict:
                 if row.get("type") == "session_meta":
                     payload = row.get("payload", {})
                     return payload if isinstance(payload, dict) else {}
+    except OSError:
+        raise
     except Exception:
         pass
     return {}
@@ -150,6 +152,8 @@ def search_codex_session(file_path: Path, keyword: str, max_matches: int):
                 score += _ROLE_WEIGHT[role]
                 if len(matches) < max_matches:
                     matches.append((role, _extract_snippet(text, tokens)))
+    except OSError:
+        raise
     except Exception:
         return None
 
@@ -176,8 +180,19 @@ def _first_user_title(file_path: Path) -> str:
                     role, text = _collect_searchable_text(json.loads(line))
                 except json.JSONDecodeError:
                     continue
-                if role == "user" and text.strip():
-                    return strip_unsafe_terminal(text.strip().splitlines()[0])[:80]
+                if role != "user" or not text.strip():
+                    continue
+                # A single user turn can contain several injected context blocks.
+                title = text.strip()
+                if title.startswith("# AGENTS.md instructions") and "</INSTRUCTIONS>" in title:
+                    title = title.partition("</INSTRUCTIONS>")[2].strip()
+                if title.startswith("<environment_context>") and "</environment_context>" in title:
+                    title = title.partition("</environment_context>")[2].strip()
+                if not title:
+                    continue
+                return strip_unsafe_terminal(title.splitlines()[0])[:80]
+    except OSError:
+        raise
     except Exception:
         pass
     return "(no messages)"
@@ -203,7 +218,12 @@ def process_codex_session(file_path: Path) -> dict | None:
     }
 
 
-def list_codex_sessions(path: Path | None = None, limit: int = 50, since: str | None = None):
+def list_codex_sessions(
+    path: Path | None = None,
+    limit: int = 50,
+    since: str | None = None,
+    project: str | Path | None = None,
+):
     files = list(iter_codex_session_files(path))
     since_ts = parse_since(since)
     if since_ts is not None:
@@ -215,9 +235,13 @@ def list_codex_sessions(path: Path | None = None, limit: int = 50, since: str | 
         for future in as_completed(futures):
             try:
                 result = future.result()
+            except FileNotFoundError:  # Removed during the scan.
+                continue
+            except OSError:
+                raise
             except Exception:
                 continue
-            if result:
+            if result and (project is None or is_in_project(result["cwd"], project)):
                 sessions.append(result)
     sessions.sort(key=lambda item: item["mtime"], reverse=True)
     return sessions[:limit]
@@ -226,22 +250,39 @@ def list_codex_sessions(path: Path | None = None, limit: int = 50, since: str | 
 def main() -> int:
     parser = argparse.ArgumentParser(description="List or search local Codex sessions")
     parser.add_argument("keyword", nargs="?", help="Keyword or multi-word query")
-    parser.add_argument("-n", "--limit", type=int, default=50)
-    parser.add_argument("-m", "--max-matches", type=int, default=3)
-    parser.add_argument("--since")
-    parser.add_argument("--path")
+    parser.add_argument("-n", "--limit", type=bounded_int(1, MAX_LIST), default=50)
+    parser.add_argument("-m", "--max-matches", type=bounded_int(1, MAX_MATCHES), default=3)
+    parser.add_argument("--offset", type=int, default=0, help="Skip first N search results")
+    parser.add_argument(
+        "--since",
+        help="Only show/search sessions modified since 'today', 'yesterday', YYYY-MM-DD, or YYYY-MM-DD HH:MM:SS",
+    )
+    parser.add_argument("--path", help="Codex sessions directory path")
+    parser.add_argument(
+        "--current-project",
+        action="store_true",
+        help="Only show/search sessions started in the working directory or below it",
+    )
     args = parser.parse_args()
+    project = Path.cwd() if args.current_project else None
+    try:
+        since_ts = parse_since(args.since)
+    except ValueError as error:
+        parser.error(str(error))
 
     roots = codex_session_dirs()
     path = ensure_allowed_path(args.path, roots, "path") if args.path else None
     if args.keyword:
         results = []
         for file_path in iter_codex_session_files(path):
+            if since_ts is not None and file_path.stat().st_mtime < since_ts:
+                continue
             result = search_codex_session(file_path, args.keyword, args.max_matches)
-            if result:
+            if result and (project is None or is_in_project(result["cwd"], project)):
                 results.append(result)
         results.sort(key=lambda item: (item["score"], item["mtime"]), reverse=True)
-        results = results[: max(0, args.limit)]
+        offset = max(0, args.offset)
+        results = results[offset : offset + args.limit]
         if not results:
             print(f'No Codex sessions found matching "{args.keyword}"')
             return 0
@@ -258,7 +299,7 @@ def main() -> int:
             print()
         return 0
 
-    sessions = list_codex_sessions(path, max(1, args.limit), args.since)
+    sessions = list_codex_sessions(path, args.limit, args.since, project)
     if not sessions:
         print("No Codex sessions found")
         return 0
@@ -276,4 +317,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as error:
+        sys.exit(read_error(error))

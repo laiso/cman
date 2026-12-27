@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 
+import argparse
 import json
 import os
 import shlex
 from sanitize import shell_cd_command, resume_command, strip_unsafe_terminal
-from scan import iter_jsonl_files
+from scan import iter_jsonl_files, present, read_error
 from path_guard import ensure_allowed_path
+from cli_args import is_in_project
 import sys
 from pathlib import Path
 
@@ -35,6 +37,10 @@ def process_file(file_path, plans_dir):
                         break
                 except json.JSONDecodeError:
                     continue
+    except FileNotFoundError:  # Removed during the scan.
+        return None
+    except OSError:
+        raise
     except Exception as e:
         print(f"Warning: Failed to read {file_path}: {e}", file=sys.stderr)
         return None
@@ -43,7 +49,7 @@ def process_file(file_path, plans_dir):
         return None
 
     plan_file = plans_dir / f"{slug}.md"
-    if not plan_file.exists():
+    if not present(plan_file):
         return None
 
     plan_file_path = str(plan_file)
@@ -51,6 +57,8 @@ def process_file(file_path, plans_dir):
     try:
         with open(plan_file, "r", encoding="utf-8") as f:
             title = strip_unsafe_terminal(f.readline().strip().lstrip("#").strip())
+    except OSError:
+        raise
     except Exception as e:
         print(f"Warning: Failed to read {plan_file}: {e}", file=sys.stderr)
         return None
@@ -62,28 +70,33 @@ def process_file(file_path, plans_dir):
 
 def main():
     default_plans_dir = Path(os.environ.get("CMAN_CLAUDE_PLANS_DIR", claude_dir() / "plans"))
-    if len(sys.argv) > 1:
-        plans_dir = ensure_allowed_path(sys.argv[1], [default_plans_dir], "plans_dir")
+    parser = argparse.ArgumentParser(description="List Claude Code plans with linked sessions")
+    parser.add_argument("plans_dir", nargs="?", help="Plans directory path")
+    parser.add_argument(
+        "--current-project",
+        action="store_true",
+        help="Only show plans linked to sessions in the working directory or below it",
+    )
+    args = parser.parse_args()
+    if args.plans_dir:
+        plans_dir = ensure_allowed_path(args.plans_dir, [default_plans_dir], "plans_dir")
     else:
         plans_dir = default_plans_dir
-
-    if not PROJECTS_DIR.exists():
-        print(f"Error: {PROJECTS_DIR} not found", file=sys.stderr)
-        return 1
 
     print("=== Claude Code Plans ===")
     print()
 
-    if not plans_dir.exists():
-        print("No sessions found")
+    if not present(PROJECTS_DIR) or not present(plans_dir):
+        print("No plans found")
         return 0
 
-    jsonl_files = list(iter_jsonl_files(PROJECTS_DIR))
+    # Sub-agent logs repeat the parent's plan and cannot be resumed.
+    jsonl_files = [f for f in iter_jsonl_files(PROJECTS_DIR) if not f.stem.startswith("agent-")]
 
     results = []
     for f in jsonl_files:
         r = process_file(f, plans_dir)
-        if r:
+        if r and (not args.current_project or is_in_project(r[3], Path.cwd())):
             results.append(r)
 
     grouped = {}
@@ -97,10 +110,9 @@ def main():
         sessions.sort(key=lambda x: x[2], reverse=True)
 
     if not sorted_results:
-        print("No sessions found")
+        print("No plans found")
         return 0
 
-    home = str(Path.home())
     for i, (slug, (title, plan_file_path, sessions)) in enumerate(sorted_results, 1):
         print(f"[{i}] {title}")
         print(f"    open {shlex.quote(strip_unsafe_terminal(plan_file_path))}")
@@ -115,4 +127,7 @@ def main():
 
 
 if __name__ == "__main__":
-    exit(main())
+    try:
+        sys.exit(main())
+    except OSError as error:
+        sys.exit(read_error(error))

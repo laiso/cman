@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+
+"""Check that one odd line in a session log never hides the session from search.
+
+Runs the real readers in scripts/ on every generated case. Standard library only.
+All input is synthetic and lives in a temporary directory.
+See ../SKILL.md for the property, the scope, and how to read the result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+KNOWN_FILE = Path(__file__).resolve().parent.parent / "known-findings.json"
+READERS = ("claude", "codex")
+DELETE = object()
+VALUES = (None, True, 5, 1.5, "", "x", [], {}, [5], {"k": 5})
+
+# --- Clean logs. Each has the session identity first and two matches. ---
+
+CLEAN = {
+    "claude": [
+        {"type": "user", "cwd": "/w/app", "message": {"content": "first needle"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "other work"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "last needle"}]}},
+    ],
+    "codex": [
+        {"type": "session_meta", "payload": {"id": "codex-id", "cwd": "/w/app", "source": "cli"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                              "content": [{"type": "input_text", "text": "first needle"}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                              "content": [{"type": "output_text", "text": "last needle"}]}},
+    ],
+}
+
+# --- Valid records that use every key the readers look at. None matches. ---
+
+RECORDS = {
+    "claude": {
+        "user": {"type": "user", "cwd": "/w/app", "message": {"content": "日本"},
+                 "toolUseResult": {"stdout": "out", "stderr": "err"}},
+        "assistant": {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "t"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}},
+        "summary": {"type": "summary", "summary": "s"},
+        "system": {"type": "system", "content": "c"},
+    },
+    "codex": {
+        "session_meta": {"type": "session_meta", "payload": {
+            "id": "other", "session_id": "other", "cwd": "/w/other", "source": "cli", "thread_source": "x"}},
+        "response_item": {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "日本"}]}},
+        "message": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "t"}]},
+    },
+}
+
+
+def dump(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+def node_paths(value: object, path: tuple = ()):
+    yield path
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+    for key, child in items:
+        yield from node_paths(child, path + (key,))
+
+
+def replaced(record: object, path: tuple, value: object) -> object:
+    if not path:
+        return value
+    result = copy.deepcopy(record)
+    target = result
+    for key in path[:-1]:
+        target = target[key]
+    if value is DELETE:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    return result
+
+
+def odd_lines(reader: str):
+    """Yield (class, detail, line bytes without newline)."""
+    for name, record in RECORDS[reader].items():
+        yield "intact record", name, dump(record)
+        for path in node_paths(record):
+            where = f"{name} record, " + (".".join(map(str, path)) or "whole line")
+            for value in VALUES + ((DELETE,) if path else ()):
+                shown = "removed" if value is DELETE else json.dumps(value)
+                label = "whole line is not an object" if not path and not isinstance(value, dict) else where
+                yield label, f"{where} = {shown}", dump(replaced(record, path, value))
+        # A write that stopped after any byte.
+        full = dump(record)
+        for cut in range(len(full)):
+            line = full[:cut]
+            try:
+                line.decode("utf-8")
+                label = "line cut between characters"
+            except UnicodeDecodeError:
+                label = "line cut inside a character"
+            yield label, f"{name} record cut after byte {cut}", line
+    for byte in range(256):
+        if byte == 0x0A:
+            continue
+        for where, line in (("alone", bytes([byte])), ("in a text", b'{"type":"x","text":"' + bytes([byte]) + b'"}')):
+            if byte >= 0x80:
+                label = "byte that is not UTF-8"
+            elif where == "alone" and chr(byte).isdigit():
+                label = "whole line is not an object"
+            else:
+                label = "single ASCII byte"
+            yield label, f"byte 0x{byte:02x} {where}", line
+    yield "number too long for Python", "5000 digits", b'{"n":' + b"9" * 5000 + b"}"
+    yield "nesting too deep for Python", "200000 levels", b"[" * 200000
+
+
+def takes_identity(reader: str, line: bytes, position: int) -> bool:
+    """True when a reader is meant to read the session's ID or project from this line."""
+    if position > 0:
+        return False
+    try:
+        # A reader may replace bad bytes, and the line can then parse.
+        row = json.loads(line.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(row, dict):
+        return False
+    if reader == "codex":  # _read_session_meta uses the first session_meta row.
+        return row.get("type") == "session_meta"
+    return isinstance(row.get("cwd"), str) and bool(row["cwd"])
+
+
+# --- Text inside a message that matches. Checked through the command line. ---
+
+MATCH_TEXTS = {
+    "emoji": "\U0001f600", "half an emoji (high surrogate)": "\ud83d", "half an emoji (low surrogate)": "\ude00",
+    "NUL": "\x00", "escape": "\x1b[31m", "carriage return": "\r", "line separator": "\u2028", "noncharacter": "\uffff",
+}
+
+
+class Checker:
+    def __init__(self, scripts: Path, work: Path):
+        self.scripts = scripts
+        self.work = work
+        self.failures: dict[tuple[str, str, str], list[str]] = {}
+        self.examples: dict[tuple[str, str, str], tuple[dict[str, bytes], str]] = {}
+        self.counts: Counter = Counter()
+        self.logs = {}
+        # Every root points at synthetic data, so real history is never read.
+        os.environ.update(HOME=str(work), CMAN_CLAUDE_DIR=str(work / "none"),
+                          CMAN_CODEX_DIR=str(work / "none"), CMAN_ALLOW_ARBITRARY_PATH="1", PYTHONIOENCODING="utf-8",
+                          PYTHONDONTWRITEBYTECODE="1")
+        for name in ("CMAN_CLAUDE_PROJECTS_DIR", "CMAN_CODEX_SESSIONS_DIR", "CMAN_MAX_SCAN_FILES"):
+            os.environ.pop(name, None)
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(scripts))
+        import search_all
+        if Path(search_all.__file__).resolve().parent != scripts.resolve():
+            raise SystemExit("ERROR: imported search_all.py from the wrong directory")
+        self.search_all = search_all.search_all
+        for reader in READERS:
+            (work / reader).mkdir()
+            self.logs[reader] = work / reader / "log-id.jsonl"
+
+    def search(self, reader: str, content: bytes) -> str:
+        self.logs[reader].write_bytes(content)
+        return self.search_all("needle", include_memory=False, source=reader,
+                               **{f"{reader}_path": str(self.logs[reader].parent)})
+
+    def fail(self, reader: str, label: str, mode: str, detail: str, files: dict[str, bytes], expected: str) -> None:
+        key = (reader, label, mode)
+        self.failures.setdefault(key, []).append(detail)
+        self.examples.setdefault(key, (files, expected))
+
+    def check_lines(self, reader: str) -> None:
+        clean = [dump(row) + b"\n" for row in CLEAN[reader]]
+        expected = self.search(reader, b"".join(clean))
+        if "first needle" not in expected or "last needle" not in expected or "/w/app" not in expected:
+            raise SystemExit(f"ERROR: the clean {reader} log is not found, so nothing can be checked:\n{expected}")
+        for label, detail, line in odd_lines(reader):
+            for position in range(len(clean) + 1):
+                if takes_identity(reader, line, position):
+                    self.counts["skipped"] += 1
+                    continue
+                endings = (b"\n", b"") if position == len(clean) else (b"\n",)
+                for ending in endings:
+                    self.counts[reader] += 1
+                    where = f"{detail}; placed after line {position} of {len(clean)}" + ("" if ending else ", no final newline")
+                    content = b"".join(clean[:position]) + line + ending + b"".join(clean[position:])
+                    files = {self.logs[reader].name: content}
+                    try:
+                        actual = self.search(reader, content)
+                    except Exception as error:
+                        self.fail(reader, label, f"search stops with {type(error).__name__}", where, files, expected)
+                        continue
+                    if actual == expected:
+                        continue
+                    missing = "results found matching" in actual.partition("\n")[0]
+                    self.fail(reader, label, "session is not found" if missing else "result is different", where,
+                              files, expected)
+
+    def check_match_texts(self, reader: str) -> None:
+        """A second, clean session must still be printed next to the odd match."""
+        folder = self.work / f"{reader}-text"
+        folder.mkdir()
+        clean = b"".join(dump(row) + b"\n" for row in CLEAN[reader])
+        neighbor = clean.replace(b"/w/app", b"/w/neighbor")
+        (folder / "neighbor.jsonl").write_bytes(neighbor)
+        expected = "Two results: one in /w/app and one in /w/neighbor.\n"
+        for name, text in MATCH_TEXTS.items():
+            self.counts[reader] += 1
+            escaped = json.dumps(text).strip('"').encode("ascii")
+            odd = clean.replace(b"first needle", b"first needle " + escaped)
+            (folder / "odd.jsonl").write_bytes(odd)
+            files = {"odd.jsonl": odd, "neighbor.jsonl": neighbor}
+            run = subprocess.run(
+                [sys.executable, str(self.scripts / "search_all.py"), "--source", reader, "--no-memory",
+                 f"--{reader}-path", str(folder), "--", "needle"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.work, check=False)
+            label = f"matching text with {name}"
+            if run.returncode:
+                last = run.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["no message"]
+                self.fail(reader, label, "command prints no results", last[0].partition(":")[0], files, expected)
+            elif b"/w/app" not in run.stdout or b"/w/neighbor" not in run.stdout:
+                self.fail(reader, label, "session is not found", "a session is missing from the output",
+                          files, expected)
+
+
+def summary(details: list[str]) -> dict:
+    """Count plus a digest, so that one failing case cannot silently replace another."""
+    return {"cases": len(details), "digest": hashlib.sha256("\n".join(sorted(details)).encode()).hexdigest()[:12]}
+
+
+def save_example(folder: Path, reader: str, files: dict[str, bytes], expected: str) -> str:
+    logs = folder / "logs"
+    logs.mkdir(parents=True)
+    for name, content in files.items():
+        (logs / name).write_bytes(content)
+    (folder / "expected.txt").write_text(expected + "\n", encoding="utf-8")
+    return (f"CMAN_ALLOW_ARBITRARY_PATH=1 python3 scripts/search_all.py --source {reader} --no-memory "
+            f"--{reader}-path {shlex.quote(str(logs.resolve()))} -- needle")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--scripts", type=Path, default=REPO / "scripts", help="Directory with the code to check")
+    parser.add_argument("--all-examples", action="store_true", help="Print every failing case, not one per finding")
+    parser.add_argument("--save-examples", type=Path, metavar="DIR",
+                        help="Write one failing log per finding to DIR, which must not exist, and print its search command")
+    parser.add_argument("--write-known", action="store_true", help="Record the current failures as known findings")
+    parser.add_argument("--self-test", action="store_true", help="Check that broken copies of scripts/ are caught")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test(args.scripts)
+    if args.save_examples and args.save_examples.exists():
+        parser.error(f"{args.save_examples} already exists")
+
+    with tempfile.TemporaryDirectory(prefix="cman-search-check-") as temp:
+        checker = Checker(args.scripts.resolve(), Path(temp))
+        for reader in READERS:
+            checker.check_lines(reader)
+            checker.check_match_texts(reader)
+
+    found = {" | ".join(key): details for key, details in checker.failures.items()}
+    examples = {" | ".join(key): (key[0], *example) for key, example in checker.examples.items()}
+    if args.write_known:
+        KNOWN_FILE.write_text(json.dumps({key: summary(found[key]) for key in sorted(found)}, indent=2) + "\n", encoding="utf-8")
+    known = json.loads(KNOWN_FILE.read_text(encoding="utf-8"))
+
+    total = sum(checker.counts[reader] for reader in READERS)
+    print(f"Python {sys.version.split()[0]}. {total} cases: "
+          + ", ".join(f"{reader} {checker.counts[reader]}" for reader in READERS)
+          + f". {checker.counts['skipped']} skipped because the line sets the session's ID or project.")
+    new = changed = 0
+    for number, key in enumerate(sorted(set(found) | set(known)), 1):
+        now = summary(found.get(key, []))
+        count, before = now["cases"], known.get(key, {"cases": 0})["cases"]
+        if now == known.get(key):
+            state = "KNOWN"
+        elif count >= before:
+            state, new = "NEW", new + 1
+        else:
+            state, changed = "FIXED" if not count else "FEWER", changed + 1
+        print(f"{state:5} {key} ({count} cases, {before} known)")
+        for detail in found.get(key, [])[: None if args.all_examples else 1]:
+            print(f"        e.g. {detail}")
+        if args.save_examples and key in examples:
+            print(f"        {save_example(args.save_examples / str(number), *examples[key])}")
+    failing = sum(map(len, found.values()))
+    if new:
+        print(f"RESULT: BROKEN. {new} finding(s) are new or fail in new cases.")
+        return 1
+    if changed:
+        print(f"RESULT: IMPROVED. {changed} recorded finding(s) shrank. Update known-findings.json.")
+        return 2
+    if failing:
+        print(f"RESULT: UNCHANGED. No new failures, but {failing} cases still fail in {len(found)} known findings.")
+    else:
+        print("RESULT: PASS. Every case holds.")
+    return 0
+
+
+# --- Broken variants. Each must produce a NEW finding for its reader. ---
+
+BREAKS = (
+    ("claude", "stop skipping lines that do not parse", "grep.py",
+     "except (json.JSONDecodeError, KeyError):\n                    continue", "except KeyError:\n                    continue"),
+    ("claude", "stop reading at a line that does not parse", "grep.py",
+     "except (json.JSONDecodeError, KeyError):\n                    continue",
+     "except (json.JSONDecodeError, KeyError):\n                    break"),
+    ("claude", "drop the check that a content part is an object", "grep.py",
+     "            if not isinstance(part, dict):\n                continue\n", ""),
+    ("codex", "stop reading at a line that does not parse", "codex_sessions.py",
+     "                except json.JSONDecodeError:\n                    continue\n                role, text",
+     "                except json.JSONDecodeError:\n                    break\n                role, text"),
+    ("codex", "drop the check that payload is an object", "codex_sessions.py",
+     "if not isinstance(payload, dict) or payload.get", "if payload.get"),
+)
+
+
+def try_break(scripts: Path, case: tuple) -> tuple[bool, str]:
+    reader, name, file_name, old, new = case
+    with tempfile.TemporaryDirectory(prefix="cman-search-break-") as temp:
+        broken = Path(temp) / "scripts"
+        shutil.copytree(scripts, broken, ignore=shutil.ignore_patterns("__pycache__"))
+        source = (broken / file_name).read_text(encoding="utf-8")
+        if source.count(old) != 1:
+            return False, f"STALE  {reader}: {name}. {file_name} no longer has this code; update BREAKS."
+        (broken / file_name).write_text(source.replace(old, new), encoding="utf-8")
+        run = subprocess.run([sys.executable, __file__, "--scripts", str(broken)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", check=False)
+    hits = [line for line in run.stdout.splitlines() if line.startswith(f"NEW   {reader} |")]
+    if run.returncode == 1 and hits:
+        return True, f"CAUGHT {reader}: {name}\n        {hits[0]}"
+    return False, f"MISSED {reader}: {name}\n{run.stdout}"
+
+
+def self_test(scripts: Path) -> int:
+    workers = max(1, min(4, (os.cpu_count() or 2) // 2))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda case: try_break(scripts, case), BREAKS))
+    for _, text in results:
+        print(text)
+    bad = sum(not caught for caught, _ in results)
+    print("SELF-TEST: " + (f"FAILED, {bad} of {len(BREAKS)}" if bad else f"all {len(BREAKS)} broken variants caught"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

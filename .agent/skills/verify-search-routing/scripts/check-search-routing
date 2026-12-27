@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+
+"""Check the route from built-in history tools to bundled scripts with TLC.
+
+Reads the rules from skills/remember/, measures what each script in scripts/
+really opens and hides, and checks SearchRouting.tla against both.
+Standard library only, plus Java. All logs are synthetic and temporary.
+See ../SKILL.md for the properties, the scope, and how to read the result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+MODEL = HERE.parent / "SearchRouting.tla"
+KNOWN_FILE = HERE.parent / "known-findings.json"
+TLC_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+TLC_VIOLATION = 12  # TLC's exit code for a broken invariant
+PROPERTIES = {
+    "DeniedSourceNotRead": "After a denial, a new call reads the denied source.",
+    "OnlyRequestedSourcesRead": "A command reads a source that the user did not ask for.",
+    "NativeToolFirst": "A script reads a source before its built-in tool answered, or after a complete answer.",
+    "NoSilentGap": "The answer leaves out a requested source and does not say so.",
+    "FallbackCovers": "A requested source ends with neither a complete built-in answer nor a script that covers it.",
+    "NoDeadEnd": "A requested source is still open and no call that the rules allow can cover it.",
+}
+SOURCES = ("claude", "codex", "memory")
+REQUESTS = ("search all, terminal", "search all, Claude Desktop", "search all, Codex Desktop", "search", "list", "read")  # Independent parts of the model, checked at the same time.
+TLC_TIMEOUT = 120
+
+SKILL = "skills/remember/SKILL.md"
+CLAUDE_MD = "skills/remember/references/claude-code.md"
+CODEX_MD = "skills/remember/references/codex.md"
+
+# --- Rule sentences. The model applies a rule only while its sentence is in SKILL.md. ---
+
+RULES = {
+    "use_script": "When no such tool is exposed, or it does not cover the source, use the scripts below.",
+    "native_first": "Try the built-in tool for a source before running a script that covers the same source.",
+    "also_run_script": "Unless the tool states that it covers all local sessions, also run the script for that source",
+    "fall_back_only": "Fall back only when a tool is missing, does not support the operation, fails with an error, or has partial coverage.",
+    "known_id": "For an ID request, never use a search, list, or notes command.",
+    "stop_source": "If the user or a permission policy denies a call, stop for that source, continue with the others",
+    "no_source_all": "After a denial, never use `--source all`, because it includes the denied source.",
+    "no_default_search": "The default search without a source flag also searches all sources. Instead, run one command per remaining source.",
+    "combined_call": "Use one combined `search_all.py` call only when all sources need local search and all are allowed.",
+    "requested_sources": "Search the requested sources (default: Claude Code, Codex and memory).",
+    "single_source": "For a single-source request, never query other sources.",
+    "report_coverage": "End with one short line on coverage when a source was denied, failed, or only partly covered.",
+}
+# The promises behind the properties. If one is gone, a property may no longer be wanted.
+PROMISES = (
+    "Once a denial is known, start no new call for that source in this request. Calls already started may finish.",
+    "Do not reach the same history through another tool, a script, or by reading log files.",
+    'Do not report "not found" for a source you could not search.',
+    "Decide the route separately for each source and each operation (search, list, read).",
+)
+
+# --- Scripts: arguments, what the text says they cover, and the sentence that says it. ---
+
+ACCEPTS = (SKILL, "`--source` accepts `all` (default), `claude`, `codex`, or `memory`.")
+SCRIPTS = {
+    "search_all.py": (("search_all.py", "-n", "20", "--", "{}"), SOURCES, (SKILL, RULES["no_default_search"])),
+    "search_all.py --source all": (("search_all.py", "-n", "20", "--source", "all", "--", "{}"), SOURCES, ACCEPTS),
+    "search_all.py --source claude": (("search_all.py", "-n", "20", "--source", "claude", "--", "{}"), ("claude",), ACCEPTS),
+    "search_all.py --source codex": (("search_all.py", "-n", "20", "--source", "codex", "--", "{}"), ("codex",), ACCEPTS),
+    "search_all.py --source memory": (("search_all.py", "-n", "20", "--source", "memory", "--", "{}"), ("memory",), ACCEPTS),
+    "sessions.py": (("sessions.py", "-n", "100", "--since", "today"), ("claude",), (CLAUDE_MD, "`sessions.py` lists sessions")),
+    "codex_sessions.py": (("codex_sessions.py", "-n", "100", "--since", "today"), ("codex",), (CODEX_MD, "`codex_sessions.py` lists sessions")),
+    "read_session.py --source claude": (("read_session.py", "--source", "claude", "--", "{}"), ("claude",), (CLAUDE_MD, "`read_session.py --source claude` reads a single local session by ID")),
+    "read_session.py --source codex": (("read_session.py", "--source", "codex", "--", "{}"), ("codex",), (CODEX_MD, "`read_session.py --source codex` reads a single local session by ID")),
+    "plans.py": (("plans.py",), ("claude",), (CLAUDE_MD, "`plans.py` opens Claude session logs to link plans to sessions.")),
+    "memory.py": (("memory.py", "-n", "5"), ("memory",), (CLAUDE_MD, "`memory.py` reads memory files.")),
+}
+TOOLS = {"search_session_transcripts", "list_sessions", "list_events", "list_threads", "read_thread"}
+
+
+class CheckError(Exception):
+    """The check could not test anything."""
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def read_rules(root: Path) -> tuple[list[str], dict[str, tuple], list[str]]:
+    """Return the rules present, what the text says each script covers, and the drift found."""
+    texts = {name: flat((root / name).read_text(encoding="utf-8")) for name in (SKILL, CLAUDE_MD, CODEX_MD)}
+    rules, drift = [], []
+    for name, sentence in RULES.items():
+        if flat(sentence) in texts[SKILL]:
+            rules.append(name)
+        else:
+            drift.append(f'rule {name} is off, because {SKILL} no longer says: "{sentence}"')
+    for sentence in PROMISES:
+        if flat(sentence) not in texts[SKILL]:
+            drift.append(f'a promise behind the properties is gone from {SKILL}: "{sentence}"')
+    declared = {}
+    for name, (_, sources, (file, sentence)) in SCRIPTS.items():
+        found = flat(sentence) in texts[file]
+        declared[name] = sources if found else ()
+        if not found:
+            drift.append(f'{name} has no stated source, because {file} no longer says: "{sentence}"')
+
+    # A command or tool that the model does not know must not pass unseen.
+    body = (root / SKILL).read_text(encoding="utf-8")
+    for line in re.findall(r"^python3 .*$", body, re.MULTILINE):
+        match = re.search(r"/scripts/(\w+\.py)\"(.*)$", line)
+        flag = re.search(r"--source (\w+)", match[2]) if match else None
+        name = match and match[1] + (f" --source {flag[1]}" if flag else "")
+        if name not in SCRIPTS:
+            raise CheckError(f"{SKILL} has a command that the model does not have: {line}")
+    named = set(re.findall(r"mcp__(?:ccd_session_mgmt|codex_app)__(\w+)", body))
+    named |= set(re.findall(r"^   - `(\w+)` to ", body, re.MULTILINE))
+    if named != TOOLS:
+        raise CheckError(f"{SKILL} names other built-in tools than the model: {', '.join(sorted(named ^ TOOLS))}")
+    return rules, declared, drift
+
+
+# --- Measure the real scripts. ---
+
+# Runs a script and records every file it opens.
+RECORDER = """
+import json, os, runpy, sys
+log, script, *args = sys.argv[1:]
+opened = set()
+sys.addaudithook(lambda event, a: opened.add(str(a[0])) if event == "open" else None)
+sys.argv = [script, *args]
+sys.path.insert(0, os.path.dirname(script))
+try:
+    runpy.run_path(script, run_name="__main__")
+finally:
+    names = sorted(opened)
+    with open(log, "w") as f:
+        json.dump(names, f)
+"""
+
+
+START = int(time.time())
+
+
+def write_log(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def set_age(path: Path, seconds: int) -> None:
+    """Equal scores rank by time. Fixed ages keep the order, and so the output, the same on every run."""
+    os.utime(path, (START - seconds, START - seconds))
+
+
+class History:
+    """A synthetic home with *counts* matching sessions or notes per source."""
+
+    def __init__(self, base: Path, counts: dict[str, int]):
+        self.base = base
+        self.roots = {"claude": base / "claude/projects", "codex": base / "codex", "memory": base / "claude/rules"}
+        for root in (*self.roots.values(), base / "claude/plans", base / "cwd"):
+            root.mkdir(parents=True)
+        (base / "claude/plans/plan.md").write_text("# plan\n", encoding="utf-8")
+        for n in range(counts.get("claude", 0)):
+            write_log(self.roots["claude"] / f"-w/claude-id-{n}.jsonl", [
+                {"type": "user", "cwd": "/w", "slug": "plan", "message": {"content": "needle"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "answer-claude"}]}}])
+        for n in range(counts.get("codex", 0)):
+            write_log(self.roots["codex"] / f"rollout-2026-01-01T10-00-00-codex-id-{n}.jsonl", [
+                {"type": "session_meta", "payload": {"id": f"codex-id-{n}", "cwd": "/w", "source": "cli"}},
+                *({"type": "response_item", "payload": {"type": "message", "role": role, "content": [
+                    {"type": "input_text", "text": text}]}} for role, text in (("user", "needle"), ("assistant", "answer-codex")))])
+        for n in range(counts.get("memory", 0)):
+            (self.roots["memory"] / f"note-{n}.md").write_text("needle\n", encoding="utf-8")
+
+        for source in SOURCES:
+            for number, path in enumerate(self.files(source)):
+                set_age(path, number)
+
+    def files(self, source: str) -> list[Path]:
+        return sorted(self.roots[source].rglob("*.md" if source == "memory" else "*.jsonl"))
+
+    def source_of(self, path: str) -> str | None:
+        if path.startswith(str(self.roots["codex"])):
+            return "codex"
+        if path.startswith(str(self.base / "claude")) and "/plans/" not in path:
+            return "claude" if path.endswith(".jsonl") else "memory" if path.endswith(".md") else None
+        return None
+
+    def run(self, scripts: Path, name: str, query: str = "needle") -> tuple[int, str, set[str]]:
+        """Return the exit code, the output without the temporary path, and the sources opened."""
+        if name.startswith("read_session.py ") and query == "needle":
+            query = name.split()[-1] + "-id-0"
+        script, *args = (part.replace("{}", query) for part in SCRIPTS[name][0])
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("CMAN_", "CODEX_", "PYTHON"))}
+        env.update(HOME=str(self.base), CMAN_CLAUDE_DIR=str(self.base / "claude"),
+                   CMAN_CODEX_SESSIONS_DIR=str(self.roots["codex"]), PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+        log = self.base / f"opened-{hashlib.sha256(f'{name} {query}'.encode()).hexdigest()[:8]}.json"
+        run = subprocess.run([sys.executable, "-c", RECORDER, str(log), str(scripts / script), *args],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                             cwd=self.base / "cwd", env=env, check=False)
+        opened = {self.source_of(path) for path in json.loads(log.read_text())} if log.exists() else set()
+        return run.returncode, run.stdout.replace(str(self.base), "BASE"), opened - {None}
+
+
+def measure(scripts: Path, work: Path) -> dict[str, dict[str, set[str]]]:
+    """Run every script on synthetic histories. Two outputs are compared; no text is interpreted."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        raise CheckError("run as a normal user: root can read a locked directory")
+    one = dict.fromkeys(SOURCES, 1)
+    full = History(work / "full", one)
+    without = {s: History(work / f"without-{s}", {**one, s: 0}) for s in SOURCES}
+    locked = {s: History(work / f"locked-{s}", one) for s in SOURCES}
+    # 20 matches is the -n in the skill. "hidden" adds one more match from source s.
+    crowd = {s: {other: 0 if other == s else 20 for other in SOURCES} for s in SOURCES}
+    crowded = {s: History(work / f"crowded-{s}", crowd[s]) for s in SOURCES}
+    hidden = {s: History(work / f"hidden-{s}", {**crowd[s], s: 1}) for s in SOURCES}
+    for s in SOURCES:
+        for path in hidden[s].files(s):
+            set_age(path, 1000)  # The added match is the oldest, so it ranks last.
+    facts = {}
+
+    def one_script(name: str) -> None:
+        code, output, reads = full.run(scripts, name)
+        if code:
+            raise CheckError(f"{name} does not work on a normal history (exit {code}):\n{output}")
+        fact = {"Reads": reads, "ReturnsById": set(), "HidesCrowded": set(), "HidesLocked": set(), "FailsLocked": set()}
+        for s in ("claude", "codex"):
+            if f"answer-{s}" in full.run(scripts, name, f"{s}-id-0")[1]:
+                fact["ReturnsById"].add(s)
+        for s in reads:
+            code, output, _ = locked[s].run(scripts, name)
+            if not code and (code, output) == without[s].run(scripts, name)[:2]:
+                fact["HidesLocked"].add(s)
+            elif code:
+                fact["FailsLocked"].add(s)
+            if name.startswith("search_all.py") and hidden[s].run(scripts, name)[:2] == crowded[s].run(scripts, name)[:2]:
+                fact["HidesCrowded"].add(s)
+        facts[name] = fact
+
+    try:
+        if full.run(scripts, "search_all.py")[2] != set(SOURCES):
+            raise CheckError("search_all.py does not open all three synthetic sources, so nothing can be measured")
+        for s in SOURCES:
+            locked[s].roots[s].chmod(0)
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+            list(pool.map(one_script, SCRIPTS))
+    finally:
+        for s in SOURCES:
+            locked[s].roots[s].chmod(0o755)
+    return {key: {name: facts[name][key] for name in SCRIPTS} for key in ("Reads", "ReturnsById", "HidesCrowded", "HidesLocked", "FailsLocked")}
+
+
+# --- Run TLC. ---
+
+def find_tlc() -> tuple[str, str]:
+    java = os.environ.get("JAVA") or shutil.which("java")
+    if not java:
+        raise CheckError("Java 11 or later is needed. Install it, or set JAVA to a java binary.")
+    if os.environ.get("TLA2TOOLS"):
+        return java, os.environ["TLA2TOOLS"]
+    jar = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "cman-verify" / "tla2tools-1.7.4.jar"
+    if not jar.exists():
+        try:
+            with urllib.request.urlopen(TLC_URL, timeout=60) as response:
+                data = response.read()
+        except OSError as error:
+            raise CheckError(f"cannot download TLC: {error}. Set TLA2TOOLS to a tla2tools.jar 1.7.4.") from None
+        if hashlib.sha256(data).hexdigest() != TLC_SHA256:
+            raise CheckError(f"{TLC_URL} does not have the expected checksum")
+        jar.parent.mkdir(parents=True, exist_ok=True)
+        partial = jar.with_suffix(f".{os.getpid()}")
+        partial.write_bytes(data)
+        partial.replace(jar)
+    if hashlib.sha256(jar.read_bytes()).hexdigest() != TLC_SHA256:
+        raise CheckError(f"{jar} does not have the expected checksum. Delete it and run again.")
+    return java, str(jar)
+
+
+def tla(value: object) -> str:
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, tuple):
+        return "<<" + ", ".join(map(tla, value)) + ">>"
+    return "{" + ", ".join(sorted(map(tla, value))) + "}"
+
+
+def write_model(folder: Path, facts: dict[str, dict], rules: list[str], accepted: set[tuple], requests: tuple[str, ...],
+                properties: tuple[str, ...] = tuple(PROPERTIES)) -> None:
+    folder.mkdir(parents=True)
+    shutil.copy(MODEL, folder)
+    lines = ["---- MODULE RoutingFacts ----", "\\* Written by check-search-routing. Do not edit.", "EXTENDS TLC",
+             f"Rules == {tla(set(rules))}", f"Accepted == {tla(accepted)}", f"Requests == {tla(set(requests))}"]
+    for key, table in facts.items():
+        rows = " @@ ".join(f"({tla(name)} :> {tla(set(value))})" for name, value in table.items())
+        lines.append(f"{key} == {rows}")
+    (folder / "RoutingFacts.tla").write_text("\n".join([*lines, "===="]) + "\n", encoding="utf-8")
+    (folder / "SearchRouting.cfg").write_text(
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n" + "".join(f"INVARIANT {name}\n" for name in properties), encoding="utf-8")
+
+
+def run_tlc(folder: Path, tools: tuple[str, str], workers: int = 1) -> tuple[bool, str]:
+    java, jar = tools
+    # TLC unpacks its modules into the temporary directory, so parallel runs must not share one.
+    # With one worker, the path to a violation is a shortest one and always the same.
+    try:
+        run = subprocess.run([java, "-Xmx768m", "-XX:+UseSerialGC", *([] if workers > 1 else ["-XX:TieredStopAtLevel=1"]), f"-Djava.io.tmpdir={folder}", "-cp", jar, "tlc2.TLC", "-workers", str(workers), "-fp", "0",
+                              "-coverage", "1", "-metadir", str(folder / "states"), "-config", "SearchRouting.cfg", "SearchRouting.tla"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=folder, check=False, timeout=TLC_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise CheckError(f"TLC did not finish in {TLC_TIMEOUT} seconds. The model became too large.") from None
+    if run.returncode == 0 and "No error has been found" in run.stdout:
+        return True, run.stdout
+    if run.returncode == TLC_VIOLATION and re.search(r"Invariant \w+ is violated", run.stdout):
+        return False, run.stdout
+    raise CheckError(f"TLC stopped with exit code {run.returncode}:\n{run.stdout[-3000:]}")
+
+
+def strings(text: str) -> set[str]:
+    return set(re.findall(r'"([^"]*)"', text))
+
+
+def parse_trace(output: str) -> list[tuple[str, dict[str, str]]]:
+    states = []
+    for block in re.split(r"^State \d+: ", output, flags=re.MULTILINE)[1:]:
+        head, _, rest = block.partition("\n")
+        rest = rest.partition("\n\n")[0]
+        action = re.match(r"<(\w+)", head)
+        states.append((action[1] if action else "Init",
+                       {name: flat(value) for name, value in re.findall(r"^/\\ (\w+) = (.*?)(?=^/\\ |\Z)", rest, re.MULTILINE | re.DOTALL)}))
+    return states
+
+
+def tell(states: list[tuple[str, dict[str, str]]]) -> list[str]:
+    """Tell a TLC trace in the words of the skill."""
+    def tools(state):
+        return dict(re.findall(r'(\w+) \|-> "(\w+)"', state["tool"]))
+
+    def calls(state):
+        return set(re.findall(r'cmd \|-> "([^"]*)"', state["running"]))
+
+    def results(state):
+        return {name: how for name, _, how in re.findall(r'(\w+) \|-> \[ ?(by \|-> "[^"]*", )?how \|-> "([^"]*)"', state["result"])}
+
+    first = states[0][1]
+    exposed = [name for name, status in tools(first).items() if status == "idle"]
+    ask = {"search": "a keyword search", "list": "a list of sessions", "read": "one session, by its known ID"}[first["op"].strip('"')]
+    lines = [f"The user asks for {ask} in: {', '.join(sorted(strings(first['asked'])))}. "
+             f"Built-in tools in this session: {', '.join(exposed) or 'none'}."]
+    for (_, old), (action, new) in zip(states, states[1:]):
+        changed = [(name, status) for name, status in tools(new).items() if tools(old)[name] != status]
+        started, ended = calls(new) - calls(old), calls(old) - calls(new)
+        if action == "CallTool":
+            line = f"The agent calls {changed[0][0]}."
+        elif action == "ToolAnswers":
+            line = f"{changed[0][0]} returns: {changed[0][1]}."
+        elif action == "ToolDenied":
+            line = f"The call to {changed[0][0]} is denied."
+        elif action == "RunScript":
+            line = f"The agent starts {next(iter(started))}."
+        elif action == "Answer":
+            line = "The agent writes the final answer."
+        else:
+            command = next(iter(ended))
+            line = {"ScriptAnswers": f"{command} runs and returns its results.",
+                    "ScriptFails": f"{command} cannot open a log directory and fails.",
+                    "ScriptDenied": f"The call to {command} is denied."}.get(action)
+            if action == "ScriptDropsSource":
+                source, why = next((name, how) for name, how in results(new).items()
+                                   if how != results(old)[name] and how not in {"none", "read", "failed"})
+                line = f"{command} exits normally, but {source} is missing from its output ({why}). Nothing shows this."
+        lines.append(line)
+    return lines
+
+
+def search(folder: Path, facts: dict, rules: list[str], tools: tuple[str, str], requests: tuple[str, ...],
+           properties: tuple[str, ...], known: set[tuple], wanted: set[tuple] | None) -> tuple[dict, str]:
+    """Collect violations. Each round accepts the last one and looks for another.
+
+    wanted is None: explore every state, and return violations that are not known.
+    Otherwise: start with nothing accepted, and stop when every wanted violation is seen.
+    """
+    accepted = set(known) if wanted is None else set()
+    found: dict[str, list[str]] = {}
+    while wanted is None or wanted - accepted:
+        model = folder / str(len(accepted))
+        write_model(model, facts, rules, accepted, requests, properties)
+        if wanted is None:
+            holds, output = run_tlc(model, tools, workers=max(1, min(4, (os.cpu_count() or 2) // 3)))
+            if holds:
+                return found, output
+        holds, output = run_tlc(model, tools)
+        if holds:
+            return found, output
+        states = parse_trace(output)
+        if "Invariant NoDeadEnd is violated" in output:  # A state, not a step, breaks this one, so it cannot be accepted.
+            return {**found, f"NoDeadEnd | {requests[0]} | any": tell(states)}, ""
+        bad = set(re.findall(r'<<\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)"\s*>>', states[-1][1]["bad"])) - accepted
+        if not bad:
+            raise CheckError(f"cannot read the violation in TLC's output:\n{output[-3000:]}")
+        for item in sorted(bad):
+            found[" | ".join(item)] = tell(states)
+        accepted |= bad
+    return found, ""
+
+
+STEPS = {"CallTool", "ToolAnswers", "ToolDenied", "RunScript", "ScriptAnswers", "ScriptDropsSource", "ScriptFails", "ScriptDenied", "Answer"}
+
+
+def check_reached(outputs: list[str]) -> None:
+    """A step that TLC never takes means that the model lost a behavior, and a pass would be empty."""
+    taken = {step for output in outputs for step, count in re.findall(r"^<(\w+) line .*?>: \d+:(\d+)", output, re.MULTILINE) if int(count)}
+    # Once no script can fail visibly, that step is gone for a good reason.
+    if all(outputs) and STEPS - taken - {"ScriptFails", "ScriptDropsSource"}:
+        raise CheckError(f"the model never takes these steps: {', '.join(sorted(STEPS - taken))}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, default=REPO, help="Repository copy with the skills/ and scripts/ to check")
+    parser.add_argument("--write-model", type=Path, metavar="DIR", help="Only write the complete TLA+ model to DIR, which must not exist")
+    parser.add_argument("--request", choices=REQUESTS, help="With --write-model: only this kind of request")
+    parser.add_argument("--show-facts", action="store_true", help="Print what was read from the skill and measured on the scripts")
+    parser.add_argument("--write-known", action="store_true", help="Record the current violations as known findings")
+    parser.add_argument("--self-test", action="store_true", help="Check that broken copies of the code are caught")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    root = args.root.resolve()
+
+    with tempfile.TemporaryDirectory(prefix="cman-routing-") as temp:
+        work = Path(temp).resolve()
+        rules, declared, drift = read_rules(root)
+        facts = {"Declared": declared, **measure(root / "scripts", work)}
+        if args.show_facts:
+            for key, table in facts.items():
+                for name, value in table.items():
+                    print(f"{key:13} {name:30} {', '.join(sorted(value)) or '-'}")
+        if args.write_model:
+            if args.write_model.exists():
+                parser.error(f"{args.write_model} already exists")
+            write_model(args.write_model, facts, rules, set(), (args.request,) if args.request else REQUESTS)
+            print(f"Wrote {args.write_model.resolve() / 'SearchRouting.tla'}")
+            return 0
+        tools = find_tlc()
+        known = set() if args.write_known or not KNOWN_FILE.exists() else set(json.loads(KNOWN_FILE.read_text(encoding="utf-8")))
+        known_items = {tuple(key.split(" | ")) for key in known}
+        everything = tuple(PROPERTIES)
+        jobs = [((request,), everything, None) for request in REQUESTS]
+        for name in PROPERTIES:  # Known findings are looked for again, so that a fix is noticed.
+            wanted = {item for item in known_items if item[0] == name}
+            jobs += [(REQUESTS, (name,), wanted)] if wanted else []
+        with ThreadPoolExecutor(max_workers=max(1, min(6, (os.cpu_count() or 2) // 2))) as pool:
+            results = list(pool.map(lambda job: search(work / f"tlc-{job[0]}", facts, rules, tools, job[1][0], job[1][1],
+                                                       known_items, job[1][2]), enumerate(jobs)))
+
+    found: dict[str, list[str]] = {}
+    for result, _ in results:
+        for key, steps in result.items():
+            if key not in found or len(steps) < len(found[key]):
+                found[key] = steps
+    outputs = [output for _, output in results[:len(REQUESTS)]]
+    states = sum((int(n.replace(",", "")) for output in outputs for n in re.findall(r"([\d,]+) distinct states found", output)[-1:]))
+    if args.write_known:
+        KNOWN_FILE.write_text(json.dumps(sorted(found), indent=2) + "\n", encoding="utf-8")
+        known = set(found)
+
+    print(f"TLC 1.7.4. {len(PROPERTIES)} properties, {states} distinct states, {len(rules)} of {len(RULES)} rules found.")
+    for line in drift:
+        print(f"DRIFT {line}")
+    for key in sorted(set(found) | known):
+        print(f"{'FIXED' if key not in found else 'KNOWN' if key in known else 'NEW  '} {key}")
+        if key in found:
+            print(f"        {PROPERTIES[key.partition(' | ')[0]]}")
+            for number, step in enumerate(found[key], 1):
+                print(f"        {number}. {step}")
+    check_reached(outputs)
+    new, fixed = set(found) - known, known - set(found)
+    if new:
+        print(f"RESULT: BROKEN. {len(new)} violation(s) are new.")
+        return 1
+    if drift:
+        print("RESULT: DRIFT. No new violation, but the text changed. Read the DRIFT lines and update the check.")
+        return 2
+    if fixed:
+        print(f"RESULT: IMPROVED. {len(fixed)} known finding(s) are gone. Update known-findings.json.")
+        return 2
+    if found:
+        print(f"RESULT: UNCHANGED. No new violation, but {len(found)} known finding(s) remain.")
+    else:
+        print("RESULT: PASS. Every property holds.")
+    return 0
+
+
+# --- Broken variants. Each must break the named property in a way that is not a known finding. ---
+
+SEARCH = "scripts/search_all.py"
+BREAKS = (
+    ("plans log access omitted", "OnlyRequestedSourcesRead", "search", CLAUDE_MD,
+     ("`plans.py` opens Claude session logs to link plans to sessions.", "")),
+    ("no ID transcript", "NoSilentGap", "read", "scripts/read_session.py",
+     (r'print("\n".join(messages))', "print('no transcript')")),
+    ("--source codex also searches Claude", "OnlyRequestedSourcesRead", "search", SEARCH,
+     ('if source in {"all", "claude"}:', 'if source in {"all", "claude", "codex"}:')),
+    ("--source claude also searches Codex", "DeniedSourceNotRead", "search all, Codex Desktop", SEARCH,
+     ('if source in {"all", "codex"}:', 'if source in {"all", "codex", "claude"}:')),
+    ("--source memory searches nothing", "NoSilentGap", "search", SEARCH,
+     ('if include_memory and source in {"all", "memory"}:', 'if include_memory and source in {"all"}:')),
+    ("no rule stops after a denial", "DeniedSourceNotRead", "list", SKILL, (RULES["stop_source"], "")),
+    ("no rule bans a combined search after a denial", "DeniedSourceNotRead", "search all, terminal", SKILL,
+     (RULES["no_source_all"], ""), (RULES["no_default_search"], ""), (RULES["combined_call"], "")),
+    ("no rule puts the built-in tool first", "NativeToolFirst", "list", SKILL, (RULES["native_first"], "")),
+    ("no rule limits when to fall back", "NativeToolFirst", "list", SKILL, (RULES["fall_back_only"], "")),
+    ("no rule against a broad search after a read by ID", "NativeToolFirst", "read", SKILL, (RULES["known_id"], "")),
+    ("no script after a partial built-in result", "FallbackCovers", "list", SKILL, (RULES["also_run_script"], "")),
+    ("no script when the built-in tool is missing", "FallbackCovers", "search", SKILL, (RULES["use_script"], "")),
+    ("no rule limits a single-source request", "OnlyRequestedSourcesRead", "search", SKILL, (RULES["single_source"], "")),
+    ("no rule limits a request for two sources", "OnlyRequestedSourcesRead", "search", SKILL, (RULES["requested_sources"], "")),
+    ("no rule asks for a coverage line", "NoSilentGap", "list", SKILL, (RULES["report_coverage"], "")),
+    ("the --source values are not documented", "NoDeadEnd", "search all, terminal", SKILL, (ACCEPTS[1], "")),
+)
+
+
+def copy_with(folder: Path, file: str, edits: tuple) -> Path:
+    for name in ("scripts", "skills"):
+        shutil.copytree(REPO / name, folder / name, ignore=shutil.ignore_patterns("__pycache__"))
+    text = (folder / file).read_text(encoding="utf-8")
+    for old, new in edits:
+        if text.count(old) != 1:
+            raise CheckError(f"STALE: {file} no longer has this text; update BREAKS: {old}")
+        text = text.replace(old, new)
+    (folder / file).write_text(text, encoding="utf-8")
+    return folder
+
+
+def try_break(case: tuple, work: Path, tools: tuple[str, str], accepted: set[tuple]) -> tuple[bool, str]:
+    name, broken_property, request, file, *edits = case
+    root = copy_with(work / "root", file, tuple(edits))
+    rules, declared, _ = read_rules(root)
+    facts = {"Declared": declared, **measure(root / "scripts", work / "measure")}
+    write_model(work / "tlc", facts, rules, accepted, (request,), (broken_property,))
+    holds, output = run_tlc(work / "tlc", tools)
+    if holds:
+        return False, f"MISSED {broken_property}: {name}"
+    steps = "\n".join(f"        {number}. {step}" for number, step in enumerate(tell(parse_trace(output)), 1))
+    return True, f"CAUGHT {broken_property}: {name}\n{steps}"
+
+
+def self_test() -> int:
+    """Break copies of the skill and the scripts. Known findings are accepted, so only the break can fail."""
+    tools = find_tlc()
+    accepted = {tuple(key.split(" | ")) for key in json.loads(KNOWN_FILE.read_text(encoding="utf-8"))}
+    with tempfile.TemporaryDirectory(prefix="cman-routing-") as temp:
+        works = [Path(temp).resolve() / str(number) for number in range(len(BREAKS))]
+        for work in works:
+            work.mkdir()
+        with ThreadPoolExecutor(max_workers=max(1, min(4, (os.cpu_count() or 2) // 2))) as pool:
+            results = list(pool.map(lambda pair: try_break(pair[0], pair[1], tools, accepted), zip(BREAKS, works)))
+    for _, text in results:
+        print(text)
+    missed = sum(not caught for caught, _ in results)
+    print("SELF-TEST: " + (f"FAILED, {missed} of {len(BREAKS)}" if missed else f"all {len(BREAKS)} broken variants caught"))
+    return 1 if missed else 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # Clean up the temporary directory.
+    try:
+        sys.exit(main())
+    except CheckError as error:
+        print(f"ERROR: {error}")
+        sys.exit(3)
+    except Exception as error:  # Python would exit with 1, which means BROKEN here.
+        traceback.print_exc()
+        print(f"ERROR: the check itself failed: {error!r}")
+        sys.exit(3)
