@@ -101,3 +101,16 @@ def test_list_codex_sessions_excludes_subagents(tmp_path, monkeypatch):
     results = list_codex_sessions(limit=10)
 
     assert [item["session_id"] for item in results] == ["main"]
+
+
+def test_session_title_skips_codex_bootstrap_messages(tmp_path):
+    rows = _session_rows("example", "/work", "Review the migration")
+    before = [
+        "# AGENTS.md instructions\n\n<INSTRUCTIONS>Project rules</INSTRUCTIONS>",
+        "<environment_context>\n<cwd>/work</cwd>\n</environment_context>",
+    ]
+    context = _session_rows("example", "/work", before[0])[1]
+    context["payload"]["content"].append({"type": "input_text", "text": before[1]})
+    rows.insert(1, context)
+    _write(tmp_path / "rollout.jsonl", rows)
+    assert list_codex_sessions(tmp_path)[0]["title"] == "Review the migration"

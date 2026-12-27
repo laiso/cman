@@ -1,0 +1,42 @@
+{
+  "HIDE | claude | call with a line before it (skills forbid this)": {
+    "cases": 132,
+    "digest": "e2d57cd7b72f"
+  },
+  "HIDE | claude | call with an environment variable before it (skills forbid this)": {
+    "cases": 66,
+    "digest": "8e1481c9b42a"
+  },
+  "HIDE | claude | call written with $CMAN_PYTHON": {
+    "cases": 198,
+    "digest": "c9d9477fe1e7"
+  },
+  "HIDE | claude | call written with quoted interpreter path with a space": {
+    "cases": 66,
+    "digest": "d45a2e823206"
+  },
+  "HIDE | claude | output with no past work": {
+    "cases": 6,
+    "digest": "9985b98048fe"
+  },
+  "HIDE | claude | output with no past work (option not named in the skills)": {
+    "cases": 6,
+    "digest": "bbdaf6cac787"
+  },
+  "HIDE | claude | output with past work (option not named in the skills)": {
+    "cases": 2,
+    "digest": "1ac9f9096bed"
+  },
+  "HIDE | claude | output with past work, after a warning": {
+    "cases": 2,
+    "digest": "7ac04c264e8a"
+  },
+  "KEEP | claude | another project's script with the same name": {
+    "cases": 24,
+    "digest": "fd1b649cc5f1"
+  },
+  "KEEP | claude | other work in the same command (skills forbid this)": {
+    "cases": 12,
+    "digest": "967af7dfc620"
+  }
+}

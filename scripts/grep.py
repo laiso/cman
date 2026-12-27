@@ -7,8 +7,10 @@ import sys
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from sanitize import display_path, shell_cd_command, resume_command, strip_unsafe_terminal
-from scan import iter_jsonl_files
+from scan import iter_jsonl_files, present, read_error
 from path_guard import ensure_allowed_path
+from cli_args import MAX_MATCHES, MAX_SEARCH, bounded_int
+from self_output import is_cman_call, is_cman_output, without_cman_calls
 
 def claude_dir() -> Path:
     return Path(os.environ.get("CMAN_CLAUDE_DIR", Path.home() / ".claude"))
@@ -43,6 +45,7 @@ def _collect_searchable_text(data):
     Build a single searchable string and display role for one JSONL line.
     Includes summary (session title), system messages, user/assistant text,
     tool_use inputs (e.g. Bash commands), and user toolUseResult stdout/stderr.
+    cman's own calls and output are skipped so searches do not match themselves.
     """
     t = data.get("type")
     if t == "summary":
@@ -72,6 +75,9 @@ def _collect_searchable_text(data):
             elif pt == "tool_use" and t == "assistant":
                 name = part.get("name", "")
                 inp = part.get("input", {})
+                if is_cman_call(name, inp):
+                    continue
+                inp = without_cman_calls(inp)
                 if isinstance(inp, dict):
                     parts.append(f"{name} {json.dumps(inp, ensure_ascii=False)}")
                 else:
@@ -84,7 +90,7 @@ def _collect_searchable_text(data):
         if isinstance(tur, dict):
             for key in ("stdout", "stderr"):
                 v = tur.get(key)
-                if isinstance(v, str) and v:
+                if isinstance(v, str) and v and not is_cman_output(v):
                     parts.append(v)
 
     full = "\n".join(p for p in parts if p)
@@ -157,6 +163,8 @@ def search_session(file_path, keyword, max_matches):
 
                 except (json.JSONDecodeError, KeyError):
                     continue
+    except OSError:
+        raise
     except Exception:
         return None
 
@@ -186,6 +194,10 @@ def search_memory_files(keyword, memory_files=None):
     for scope, file_path in memory_files:
         try:
             text = file_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise
         except Exception:
             continue
         if not _all_tokens_match(tokens, text.lower()):
@@ -203,8 +215,8 @@ def search_memory_files(keyword, memory_files=None):
 def main():
     parser = argparse.ArgumentParser(description="Search Claude session contents by keyword")
     parser.add_argument("keyword", help="Keyword (or multi-word query) to search for")
-    parser.add_argument("-n", "--limit", type=int, default=20, help="Max sessions to show (default: 20)")
-    parser.add_argument("-m", "--max-matches", type=int, default=3, help="Max matches per session (default: 3)")
+    parser.add_argument("-n", "--limit", type=bounded_int(1, MAX_SEARCH), default=20, help="Max sessions to show (default: 20)")
+    parser.add_argument("-m", "--max-matches", type=bounded_int(1, MAX_MATCHES), default=3, help="Max matches per session (default: 3)")
     parser.add_argument("--offset", type=int, default=0, help="Skip first N results for pagination (default: 0)")
     parser.add_argument("--path", type=str, help="Projects directory path")
     parser.add_argument("--exclude-subagents", action="store_true", help="Exclude agent-* session files")
@@ -212,9 +224,12 @@ def main():
 
     project_dir = ensure_allowed_path(args.path, [PROJECTS_DIR], "path") if args.path else PROJECTS_DIR
 
-    if not project_dir.exists():
-        print(f"Error: {project_dir} not found", file=sys.stderr)
-        return 1
+    if not present(project_dir):
+        if args.path:
+            print(f"Error: {project_dir} not found", file=sys.stderr)
+            return 1
+        print(f'No sessions found matching "{args.keyword}"')
+        return 0
 
     jsonl_files = list(iter_jsonl_files(project_dir))
     # Sub-agent logs are implementation noise and are never user-facing memory.
@@ -227,7 +242,10 @@ def main():
             for f in jsonl_files
         }
         for future in as_completed(futures):
-            result = future.result()
+            try:
+                result = future.result()
+            except FileNotFoundError:  # Removed during the scan.
+                continue
             if result:
                 results.append(result)
 
@@ -267,4 +285,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as error:
+        sys.exit(read_error(error))

@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+
+"""Check that search skips cman's own recorded runs, and nothing else.
+
+HIDE: a recorded cman run is never returned by search_all.py.
+KEEP: every other recorded call, output, and message is still found.
+
+Runs the real code in scripts/ on every generated case. Standard library only.
+All input is synthetic and lives in a temporary directory.
+See ../SKILL.md for the property, the scope, and how to read the result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+KNOWN_FILE = Path(__file__).resolve().parent.parent / "known-findings.json"
+AGENTS = ("claude", "codex")
+# memory.py reads these fixed paths whatever HOME is. Its output would then depend on the machine.
+MANAGED = ("/Library/Application Support/ClaudeCode/CLAUDE.md", "/etc/claude-code/CLAUDE.md",
+           "C:/Program Files/ClaudeCode/CLAUDE.md")
+SCRIPTS = ("read_session", "search_all", "sessions", "codex_sessions", "grep", "plans", "memory")
+KEY = "needle"
+
+# --- Commands that run cman. The skills are the source; see skill_commands(). ---
+
+FALLBACK = "try `$CMAN_PYTHON` when it is set, then `python`, then `/usr/bin/python3`"
+INTERPRETERS = {  # label -> how the agent can write it
+    "python3, python, or a plain path": ("python3", "python", "/usr/bin/python3", "/opt/py/bin/python3.12"),
+    "$CMAN_PYTHON": ("$CMAN_PYTHON", '"$CMAN_PYTHON"', '"${CMAN_PYTHON}"'),
+    "quoted interpreter path with a space": ('"/opt/my tools/bin/python3"',),
+}
+ROOTS = ("/home/u/.claude/plugins/cache/cman/cman/2.0.0", "/Users/u/My Plugins/cman", "/Users/o'brien/cman",
+         "/home/u/作業/cman", "${CLAUDE_PLUGIN_ROOT}", "C:\\Users\\u\\cman")
+# The skills forbid these, but an agent can still write them.
+WRAPPERS = {
+    "cd or && or ; before it": ("cd /w/app && {}", "cd /w/app; {}", "cd '/w/my app' && {}"),
+    "a line before it": ("cd /w/app\n{}", "# search history\n{}"),
+    "an environment variable before it": ("LANG=C {}",),
+    "a pipe or redirect after it": ("{} | head -50", "{} 2>&1", "{} 2>/dev/null || true"),
+}
+MCP_1X = ("list_sessions", "list_plans", "list_memory", "search_sessions", "list_codex_sessions", "search_codex_sessions", "search_all")
+
+# --- Work that is not cman. Each contains KEY and must stay searchable. ---
+
+ORDINARY_COMMANDS = (
+    f"grep -rn {KEY} scripts/search_all.py", f"cat scripts/sessions.py | grep {KEY}", f"git log -S {KEY} -- scripts/grep.py",
+    f"python3 scripts/smoke.py {KEY}", f"python3 -m pytest tests/test_grep.py -k {KEY}", f"python3 -c 'print(\"{KEY}\")'",
+    f"python3 manage.py {KEY}", f"python3 lib/sessions.py {KEY}", f"python3 sessions.py {KEY}",
+    f"python3 /w/shop/lib/sessions.py {KEY}", f"python3 /w/shop/dbscripts/sessions.py {KEY}",
+    f"vim scripts/plans.py # {KEY}", f"sed -n 1,9p scripts/memory.py; echo {KEY}", f"node scripts/search_all.js {KEY}",
+)
+ORDINARY_OUTPUTS = (
+    f"{KEY}", f"No sessions table in the {KEY} database", f"No results found matching {KEY}",
+    f"=== Sessions table: {KEY} ===", f"=== {KEY} Sessions ===", f"=== test session starts ===\n{KEY} PASSED",
+    f"# Docs with {KEY}\n\n=== Claude Sessions ===\n\nThis heading starts a list.",
+    f"commit 1a2b\n\n    Print '=== Cross-agent memory matching \"x\" ===' for {KEY}",
+)
+
+
+class CheckError(Exception):
+    """The check could not test anything. Neither a pass nor a finding."""
+
+
+def skill_commands() -> list[tuple[str, str]]:
+    """Return (script, arguments) of every command that the skills tell the agent to run."""
+    found = []
+    for skill in ("remember", "cm-status"):
+        text = (REPO / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+        if FALLBACK not in text:
+            raise CheckError(f"skills/{skill}/SKILL.md changed its interpreter fallback; update FALLBACK and INTERPRETERS")
+        for line in text.splitlines():
+            if not line.startswith("python3 "):
+                continue
+            match = re.fullmatch(r'python3 "\$\{CLAUDE_PLUGIN_ROOT\}/scripts/(\w+)\.py"(.*)', line)
+            if not match or match[1] not in SCRIPTS:
+                raise CheckError(f"skills/{skill}/SKILL.md has a command in a new form: {line}")
+            command = (match[1], match[2].replace("KEYWORDS", KEY).strip())
+            if command not in found:
+                found.append(command)
+    if len(found) < 8:
+        raise CheckError("too few commands found in the skills")
+    return found
+
+
+def write_rows(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+
+
+def make_home(home: Path, size: int) -> None:
+    """Synthetic history of all agents in projects app0, app1, ... Every text contains KEY.
+    """
+    suffix = "-project-with-a-rather-long-directory-name-in-it" if size > 2 else ""
+    (home / "work" / "app0").mkdir(parents=True)
+    for number in range(size):
+        cwd = str(home / "work" / f"app{number}{suffix if number else str()}")  # Commands run in app0.
+        folder = home / ".claude" / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", cwd)
+        write_rows(folder / f"claude-{number}.jsonl", [
+            {"type": "user", "cwd": cwd, "slug": f"plan-{number}", "message": {"content": f"{KEY} claude work"}}])
+        memory = folder / "memory" / "MEMORY.md"
+        memory.parent.mkdir()
+        memory.write_text(f"- {KEY} note about this project, in a line of ordinary length for a memory index file\n" * 5,
+                          encoding="utf-8")
+        plan = home / ".claude" / "plans" / f"plan-{number}.md"
+        plan.parent.mkdir(exist_ok=True)
+        plan.write_text(f"# {KEY} plan\n", encoding="utf-8")
+        write_rows(home / ".codex/sessions" / f"codex-{number}.jsonl", [
+            {"type": "session_meta", "payload": {"id": f"codex-{number}", "cwd": cwd, "source": "cli"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": f"{KEY} codex work"}]}}])
+
+
+# --- How each agent records a shell call, its output, and a message. ---
+
+def call_rows(agent: str, command: str, tool: str | None = None) -> list[dict]:
+    arguments = {"keyword": command} if tool else {"command": command}
+    if agent == "claude":
+        return [{"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t", "name": tool or "Bash", "input": arguments}]}}]
+    return [{"type": "response_item", "payload": {
+        "type": "function_call", "call_id": "t", "name": tool or "shell", "arguments": json.dumps(arguments)}}]
+
+
+def output_rows(agent: str, output: str, code: int = 0) -> list[dict]:
+    if agent == "claude":  # stderr is part of stdout. A failed command has a string, not an object.
+        return [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": output}]},
+                 "toolUseResult": f"Error: Exit code {code}\n{output}" if code else {"stdout": output, "stderr": ""}}]
+    return [{"type": "response_item", "payload": {"type": "function_call_output", "call_id": "t", "output": output}}]
+
+
+def message_rows(agent: str, role: str, text: str) -> list[dict]:
+    if agent == "claude":
+        return [{"type": role, "message": {"content": [{"type": "text", "text": text}]}}]
+    kind = "input_text" if role == "user" else "output_text"
+    return [{"type": "response_item", "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}}]
+
+
+HEADER = {
+    "claude": {"type": "system", "cwd": "/w/searcher"},
+    "codex": {"type": "session_meta", "payload": {"id": "searcher", "cwd": "/w/searcher", "source": "cli"}},
+}
+
+
+class Checker:
+    def __init__(self, scripts: Path, work: Path):
+        self.scripts, self.work = scripts, work
+        self.failures: dict[str, list[str]] = {}
+        self.examples: dict[str, tuple[str, str, list[dict], str]] = {}
+        self.cases = {"HIDE": 0, "KEEP": 0}
+        for name in [name for name in os.environ if name.startswith("CMAN_")] + ["CODEX_HOME"]:
+            os.environ.pop(name, None)
+        # Every root points at synthetic data, so real history is never read.
+        os.environ.update(HOME=str(work / "none"), PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(scripts))
+        import search_all
+        if Path(search_all.__file__).resolve().parent != scripts:
+            raise CheckError("imported search_all.py from the wrong directory")
+        self.search_all = search_all.search_all
+        for agent in AGENTS:
+            (work / "logs" / agent).mkdir(parents=True)
+
+    def found(self, agent: str, rows: list[dict], query: str) -> bool:
+        folder = self.work / "logs" / agent
+        write_rows(folder / "searcher.jsonl", [HEADER[agent], *rows])
+        text = self.search_all(query, include_memory=False, source=agent, **{f"{agent}_path": str(folder)})
+        return not text.startswith(f"No {agent} results found")
+
+    def case(self, rule: str, agent: str, label: str, detail: str, rows: list[dict], query: str = KEY) -> None:
+        self.cases[rule] += 1
+        if self.found(agent, rows, query) == (rule == "KEEP"):
+            return
+        key = f"{rule} | {agent} | {label}"
+        self.failures.setdefault(key, []).append(detail)
+        self.examples.setdefault(key, (rule, agent, rows, query))
+
+    def hide(self, agent: str, label: str, detail: str, rows: list[dict], text: str, query: str) -> None:
+        self.case("HIDE", agent, label, detail, rows, query)
+        # The same text in a message is not a cman run. This also proves that the query can match it.
+        for role in ("user", "assistant"):
+            self.case("KEEP", agent, f"{role} message that quotes a cman run", detail, message_rows(agent, role, text), query)
+
+    # --- HIDE ---
+
+    def check_calls(self) -> None:
+        def one(label: str, command: str) -> None:
+            for agent in AGENTS:
+                self.hide(agent, label, command, call_rows(agent, command), command, "scripts")
+
+        commands = skill_commands() + [("grep", KEY)]
+        for script, arguments in commands:
+            for root in ROOTS:
+                slash = "\\" if "\\" in root else "/"
+                path = f"{root}{slash}scripts{slash}{script}.py"
+                for label, interpreters in INTERPRETERS.items():
+                    for interpreter in interpreters:
+                        one(f"call written with {label}", f'{interpreter} "{path}" {arguments}'.strip())
+                for label, wrappers in WRAPPERS.items():
+                    for wrapper in wrappers:
+                        one(f"call with {label} (skills forbid this)", wrapper.format(f'python3 "{path}" {arguments}'.strip()))
+        for name in MCP_1X:
+            for prefix in ("mcp__plugin_cman_cman__", "mcp__cman__"):
+                self.hide("claude", "cman 1.x tool call", prefix + name, call_rows("claude", KEY, prefix + name), KEY, KEY)
+
+    def check_outputs(self) -> None:
+        for path in MANAGED:
+            if Path(path).exists():
+                raise CheckError(f"{path} exists, so memory.py prints it. Run the check on a machine or container without it")
+        homes = {"normal history": 2, "one unreadable log": 2, "long history": 450}
+        for name, size in homes.items():
+            make_home(self.work / name, size)
+        # A log that is not UTF-8 makes plans.py print a warning.
+        (self.work / "one unreadable log" / ".claude" / "projects" / "bad.jsonl").write_bytes(b"\xff\n")
+        (self.work / "no history" / "work" / "app0").mkdir(parents=True)
+        in_skills = [(script, shlex.split(arguments)) for script, arguments in skill_commands()]
+        others = [("search_all", ["--source", "claude", KEY]),
+                  ("search_all", ["--source", "memory", KEY]), ("grep", [KEY]), ("codex_sessions", [KEY]),
+                  ("sessions", ["-q"]), ("memory", ["-c"]), ("memory", ["-c", "app1"])]
+        jobs = [(home, script, arguments, known) for home in (*homes, "no history")
+                for commands, known in ((in_skills, True), (others, False)) for script, arguments in commands]
+
+        def run(job: tuple) -> subprocess.CompletedProcess:
+            home, script, arguments, _ = job
+            if script == "read_session":
+                arguments = [*arguments[:-1], arguments[1] + "-0"]
+            environment = {k: v for k, v in os.environ.items() if not k.startswith(("CMAN_", "CODEX_"))}
+            environment["HOME"] = str(self.work / home)
+            return subprocess.run([sys.executable, str(self.scripts / f"{script}.py"), *arguments],
+                                  cwd=self.work / home / "work" / "app0", env=environment, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, encoding="utf-8", check=False)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            runs = list(pool.map(run, jobs))
+        for (home, script, arguments, known), result in zip(jobs, runs):
+            output = result.stdout
+            if "Traceback" in output or not output.strip():
+                raise CheckError(f"{script}.py {arguments} failed on {home}:\n{output}")
+            detail = f"{script}.py {shlex.join(arguments)} on {home}"
+            for agent in AGENTS:
+                recorded = output
+                kind = "output with past work" if KEY in recorded.replace(f'"{KEY}"', "") else "output with no past work"
+                if output.startswith("Warning:"):
+                    kind += ", after a warning"
+                kind += "" if known else " (option not named in the skills)"
+                query = KEY if KEY in recorded else recorded.split()[0]
+                self.hide(agent, kind, detail, output_rows(agent, output, result.returncode), recorded, query)
+
+    # --- KEEP ---
+
+    def check_ordinary(self) -> None:
+        run = f'python3 "{ROOTS[0]}/scripts/search_all.py" -- x'
+        hidden_output = '=== Cross-agent memory matching "x" ===\n'
+        for agent in ("claude",):  # Codex search never reads tool calls or tool output.
+            def one(label: str, command: str) -> None:
+                self.case("KEEP", agent, label, command, call_rows(agent, command))
+
+            for command in ORDINARY_COMMANDS:
+                one("ordinary command", command)
+            for script in SCRIPTS:
+                name = f"{script}.py"
+                near = {name[:i] + new + name[i + cut:] for i in range(len(name) + 1) for new, cut in (("", 1), ("x", 0), ("x", 1))}
+                for changed in sorted(near - {f"{other}.py" for other in SCRIPTS}):
+                    one("script with a similar name", f'python3 "{ROOTS[0]}/scripts/{changed}" {KEY}')
+                for path in (f"scripts/{name}", f"./scripts/{name}", f"/w/shop/scripts/{name}", f"tools/dbscripts/{name}"):
+                    one("another project's script with the same name", f"python3 {path} {KEY}")
+                own = f'python3 "{ROOTS[0]}/scripts/{name}"'
+                one("other work in the same command (skills forbid this)", f"git commit -m {KEY} && {own}")
+                one("other work in the same command (skills forbid this)", f"{own}; git commit -m {KEY}")
+            for output in ORDINARY_OUTPUTS:
+                self.case("KEEP", agent, "ordinary output", output, output_rows(agent, output))
+        # Work in the same message as a cman call, before and after it.
+        for agent, ordinary in (("claude", "ls"),):
+            own_row, = call_rows(agent, run)
+            own_part = own_row["message"]["content"][0]
+            for kind, (row,) in (("text", message_rows(agent, "assistant", KEY)), ("call", call_rows(agent, f"{ordinary} {KEY}"))):
+                part = row["message"]["content"][0]
+                for order, parts in (("before", [part, own_part]), ("after", [own_part, part])):
+                    mixed = {**own_row, "message": {**own_row["message"], "content": parts}}
+                    self.case("KEEP", agent, "other work in the same message", f"{kind} {order} the cman call", [mixed])
+        for stream, other in (("stdout", "stderr"), ("stderr", "stdout")):
+            row, = output_rows("claude", "")
+            row["toolUseResult"] = {stream: KEY, other: hidden_output}
+            self.case("KEEP", "claude", "ordinary output", f"{stream} next to cman output in {other}", [row])
+
+
+def summary(details: list[str]) -> dict:
+    """Count plus a digest, so that one failing case cannot silently replace another."""
+    return {"cases": len(details), "digest": hashlib.sha256("\n".join(sorted(details)).encode()).hexdigest()[:12]}
+
+
+def save_example(folder: Path, rule: str, agent: str, rows: list[dict], query: str) -> str:
+    write_rows(folder / "logs" / "searcher.jsonl", [HEADER[agent], *rows])
+    expected = "a result for /w/searcher" if rule == "KEEP" else f"No {agent} results found"
+    return (f"expected: {expected}\n        CMAN_ALLOW_ARBITRARY_PATH=1 python3 scripts/search_all.py --source {agent} "
+            f"--no-memory --{agent}-path {shlex.quote(str((folder / 'logs').resolve()))} -- {shlex.quote(query)}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--scripts", type=Path, default=REPO / "scripts", help="Directory with the code to check")
+    parser.add_argument("--all-examples", action="store_true", help="Print every failing case, not one per finding")
+    parser.add_argument("--save-examples", type=Path, metavar="DIR",
+                        help="Write one failing log per finding to DIR, which must not exist, and print its search command")
+    parser.add_argument("--write-known", action="store_true", help="Record the current failures as known findings")
+    parser.add_argument("--self-test", action="store_true", help="Check that broken copies of scripts/ are caught")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test(args.scripts)
+    if args.save_examples and args.save_examples.exists():
+        parser.error(f"{args.save_examples} already exists")
+
+    with tempfile.TemporaryDirectory(prefix="cman-self-check-") as temp:
+        try:
+            checker = Checker(args.scripts.resolve(), Path(temp).resolve())
+            checker.check_calls()
+            checker.check_outputs()
+            checker.check_ordinary()
+        except CheckError as error:
+            print(f"ERROR: {error}")
+            return 3
+
+    found = checker.failures
+    if args.write_known:
+        KNOWN_FILE.write_text(json.dumps({key: summary(found[key]) for key in sorted(found)}, indent=2) + "\n", encoding="utf-8")
+    known = json.loads(KNOWN_FILE.read_text(encoding="utf-8")) if KNOWN_FILE.exists() else {}
+    print(f"Python {sys.version.split()[0]}. {checker.cases['HIDE']} HIDE cases, {checker.cases['KEEP']} KEEP cases.")
+    new = changed = 0
+    for number, key in enumerate(sorted(set(found) | set(known)), 1):
+        now = summary(found.get(key, []))
+        count, before = now["cases"], known.get(key, {"cases": 0})["cases"]
+        if now == known.get(key):
+            state = "KNOWN"
+        elif count >= before:
+            state, new = "NEW", new + 1
+        else:
+            state, changed = "FIXED" if not count else "FEWER", changed + 1
+        print(f"{state:5} {key} ({count} cases, {before} known)")
+        for detail in found.get(key, [])[: None if args.all_examples else 1]:
+            print(f"        e.g. {detail!r}")
+        if args.save_examples and key in found:
+            print(f"        {save_example(args.save_examples / str(number), *checker.examples[key])}")
+    if new:
+        print(f"RESULT: BROKEN. {new} finding(s) are new or fail in new cases.")
+        return 1
+    if changed:
+        print(f"RESULT: IMPROVED. {changed} recorded finding(s) shrank. Update known-findings.json.")
+        return 2
+    if found:
+        print(f"RESULT: UNCHANGED. No new failures, but {sum(map(len, found.values()))} cases still fail in {len(found)} known findings.")
+    else:
+        print("RESULT: PASS. Every case holds.")
+    return 0
+
+
+# --- Broken variants. Each must produce a NEW finding under its rule and agent. ---
+
+BREAKS = (
+    ("HIDE | claude", "index cman calls", "grep.py", "if is_cman_call(name, inp):", "if False:"),
+    ("HIDE | claude", "index cman output", "grep.py", " and not is_cman_output(v)", ""),
+    ("HIDE | codex", "index every Codex item", "codex_sessions.py",
+     '    if not isinstance(payload, dict) or payload.get("type") != "message":\n        return None, ""\n',
+     '    if payload.get("type") != "message":\n        return "assistant", json.dumps(payload)\n'),
+    ("HIDE | claude", "forget one script name", "self_output.py", "|plans|memory)\"", "|memory)\""),
+    ("HIDE | claude", "forget one output heading", "self_output.py", "    r\"|Claude Code Plans ===\"\n", ""),
+    ("HIDE | claude", "forget the 1.x tools", "self_output.py", "_LEGACY_TOOL_RE.match(name)", "False"),
+    ("KEEP | claude", "accept a script in any directory", "self_output.py", "_DIR = r\"(?:|.*[/\\\\])scripts[/\\\\]\"", "_DIR = r\".*\""),
+    ("KEEP | claude", "accept any script name", "self_output.py", "r\"(?:search_all|read_session|sessions|codex_sessions|grep|plans|memory)\"", "r\"\\w+\""),
+    ("KEEP | claude", "find a cman heading anywhere in the output", "self_output.py",
+     'r"^\\s*(?:"', 'r"(?s:.*)(?:"'),
+    ("KEEP | claude", "drop the rest of a message with a cman call", "grep.py",
+     "if is_cman_call(name, inp):\n                    continue", "if is_cman_call(name, inp):\n                    return None, \"\""),
+)
+
+
+def try_break(scripts: Path, case: tuple) -> tuple[bool, str]:
+    where, name, file_name, old, new = case
+    with tempfile.TemporaryDirectory(prefix="cman-self-break-") as temp:
+        broken = Path(temp) / "scripts"
+        shutil.copytree(scripts, broken, ignore=shutil.ignore_patterns("__pycache__"))
+        source = (broken / file_name).read_text(encoding="utf-8")
+        if source.count(old) != 1:
+            return False, f"STALE  {where}: {name}. {file_name} no longer has this code; update BREAKS."
+        (broken / file_name).write_text(source.replace(old, new), encoding="utf-8")
+        run = subprocess.run([sys.executable, __file__, "--scripts", str(broken)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", check=False)
+    hits = [line for line in run.stdout.splitlines() if line.startswith(f"NEW   {where} |")]
+    if run.returncode == 1 and hits:
+        return True, f"CAUGHT {where}: {name}\n        {hits[0]}"
+    return False, f"MISSED {where}: {name}\n{run.stdout}"
+
+
+def self_test(scripts: Path) -> int:
+    with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) // 2))) as pool:
+        results = list(pool.map(lambda case: try_break(scripts, case), BREAKS))
+    for _, text in results:
+        print(text)
+    bad = sum(not caught for caught, _ in results)
+    print("SELF-TEST: " + (f"FAILED, {bad} of {len(BREAKS)}" if bad else f"all {len(BREAKS)} broken variants caught"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

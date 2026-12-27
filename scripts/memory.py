@@ -2,9 +2,12 @@
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
+from scan import present, read_error, walk_files
 from sanitize import strip_unsafe_terminal
+from cli_args import MAX_PREVIEW_LINES, bounded_int
 
 
 def claude_dir() -> Path:
@@ -31,49 +34,62 @@ def find_claude_md_files(cwd: str | Path | None = None):
 
     # User-level
     user_claude_md = claude_dir() / "CLAUDE.md"
-    if user_claude_md.exists():
+    if present(user_claude_md):
         files.append(("user", user_claude_md))
 
     # User rules
     user_rules_dir = claude_dir() / "rules"
-    if user_rules_dir.exists():
-        for f in user_rules_dir.rglob("*.md"):
+    if present(user_rules_dir):
+        for f in walk_files(user_rules_dir, ".md"):
             files.append(("user-rules", f))
 
     # Project-level (current directory)
     cwd = Path(cwd) if cwd else Path.cwd()
     project_claude_md = cwd / "CLAUDE.md"
-    if project_claude_md.exists():
+    if present(project_claude_md):
         files.append(("project", project_claude_md))
 
     project_claude_dir = cwd / ".claude" / "CLAUDE.md"
-    if project_claude_dir.exists():
+    if present(project_claude_dir):
         files.append(("project", project_claude_dir))
 
     # Project rules
     project_rules_dir = cwd / ".claude" / "rules"
-    if project_rules_dir.exists():
-        for f in project_rules_dir.rglob("*.md"):
+    if present(project_rules_dir):
+        for f in walk_files(project_rules_dir, ".md"):
             files.append(("project-rules", f))
 
     # Auto memory
     memory_dir = claude_projects_dir()
-    if memory_dir.exists():
+    if present(memory_dir):
         for proj_dir in sorted(
-            memory_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True
+            filter(present, memory_dir.iterdir()), key=lambda x: x.stat().st_mtime, reverse=True
         ):
             memory_md = proj_dir / "memory" / "MEMORY.md"
-            if memory_md.exists():
+            if present(memory_md):
                 files.append(("auto-memory", memory_md))
 
             # Other memory files
             memory_files_dir = proj_dir / "memory"
-            if memory_files_dir.exists():
-                for f in memory_files_dir.glob("*.md"):
-                    if f.name != "MEMORY.md":
+            if present(memory_files_dir):
+                for f in memory_files_dir.iterdir():
+                    if f.suffix == ".md" and f.name != "MEMORY.md" and not f.is_dir():
                         files.append(("auto-memory", f))
 
     return files
+
+
+def current_project_files(files, cwd: str | Path | None = None):
+    """Keep only project-scoped files and the auto-memory of *cwd*."""
+    # Claude Code names each project folder after its path, with every
+    # character other than ASCII letters and digits replaced by "-".
+    folder = re.sub(r"[^a-zA-Z0-9]", "-", str(Path(cwd) if cwd else Path.cwd()))
+    return [
+        (scope, f)
+        for scope, f in files
+        if scope in {"project", "project-rules"}
+        or (scope == "auto-memory" and f.parent.parent.name == folder)
+    ]
 
 
 def get_file_preview(file_path: Path, lines: int = 5) -> str:
@@ -100,12 +116,19 @@ def main():
     parser = argparse.ArgumentParser(description="View and manage Claude memory files")
     parser.add_argument("-c", "--cat", action="store_true", help="Display file content")
     parser.add_argument(
-        "-n", "--lines", type=int, default=5, help="Number of lines to preview"
+        "-n", "--lines", type=bounded_int(0, MAX_PREVIEW_LINES), default=5, help="Number of lines to preview"
     )
     parser.add_argument("pattern", nargs="?", help="Filter files by pattern")
+    parser.add_argument(
+        "--current-project",
+        action="store_true",
+        help="Only show memory that belongs to the working directory",
+    )
     args = parser.parse_args()
 
     files = find_claude_md_files()
+    if args.current_project:
+        files = current_project_files(files)
 
     if args.pattern:
         files = [
@@ -152,13 +175,11 @@ def main():
         for line in preview.split("\n"):
             print(f"  {strip_unsafe_terminal(line)}")
 
-    print()
-    print("Usage:")
-    print("  cc-memory -c        # Display content")
-    print("  cc-memory pattern   # Filter by pattern")
-
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as error:
+        sys.exit(read_error(error))

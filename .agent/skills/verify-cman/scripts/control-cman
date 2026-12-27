@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Drive cman against a disposable synthetic history and keep the evidence.
+
+  control-cman launch [--root DIR]             create a run, print its directory
+  control-cman doctor RUN [--host]             read-only check; --host adds login
+  control-cman script RUN NAME [opts] -- SCRIPT [ARGS...]
+  control-cman claude RUN NAME [opts] -- PROMPT      live agent, uses quota
+  control-cman install RUN NAME                install into a private Claude config
+  control-cman cleanup RUN                     delete the fixture, keep evidence
+
+script/claude options: --cwd alpha|bravo, --expect TOKEN, --reject TOKEN
+(repeatable). A TOKEN is a name from evidence/answer-key.json. Any other text is
+matched literally. @TOKEN@ is replaced inside ARGS and PROMPT.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+SCRIPTS = ("search_all", "sessions", "codex_sessions", "plans", "memory")
+MARK = ".cman-verify-run"
+
+
+def build_id() -> dict:
+    digest = hashlib.sha256()
+    for top in ("scripts", "skills", ".claude-plugin"):
+        for path in sorted((ROOT / top).rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                digest.update(str(path.relative_to(ROOT)).encode() + b"\0" + path.read_bytes())
+    rev = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                         text=True, capture_output=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--", "scripts", "skills",
+                            ".claude-plugin"], text=True, capture_output=True).stdout.strip()
+    version = json.loads((ROOT / ".claude-plugin/plugin.json").read_text())["version"]
+    return {"version": version, "git": rev + ("-dirty" if dirty else ""), "content_sha256": digest.hexdigest()[:16]}
+
+
+def write_jsonl(path: Path, rows: list, age_days: float = 0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    if age_days:
+        stamp = time.time() - age_days * 86400
+        os.utime(path, (stamp, stamp))
+
+
+def claude_rows(cwd, text, slug=None):
+    first = {"type": "user", "cwd": str(cwd), "message": {"content": text}}
+    if slug:
+        first["slug"] = slug
+    return [first, {"type": "assistant", "message": {"content": "Done."}}]
+
+
+def codex_rows(sid, cwd, text, source="cli"):
+    return [{"type": "session_meta", "payload": {"id": sid, "cwd": str(cwd), "source": source}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": text}]}}]
+
+
+def launch(args):
+    parent = Path(args.root).resolve() if args.root else Path(tempfile.gettempdir()).resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="cman-verify-", dir=parent))
+    (run / MARK).touch()
+    (run / "evidence").mkdir()
+    fx = run / "fixture"
+    key = {"KEY": "zq" + secrets.token_hex(5)}
+    projects, codex = fx / "claude/projects", fx / "codex"
+    plans = fx / "claude/plans"
+    plans.mkdir(parents=True)
+
+    def token(name):
+        key[name] = "proof" + secrets.token_hex(5)
+        return key[name]
+
+    for name in ("alpha", "bravo"):
+        cwd = fx / "work" / name
+        cwd.mkdir(parents=True)
+        folder = projects / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd))
+        for agent in ("claude", "codex"):
+            sid = key[f"{agent}-{name}-id"] = str(uuid.uuid4())
+            text = f"Fix {key['KEY']} parser in {name}, code {token(f'{agent}-{name}-proof')}"
+            if agent == "claude":
+                write_jsonl(folder / f"{sid}.jsonl", claude_rows(cwd, text, f"plan-{name}"))
+            else:
+                write_jsonl(codex / f"rollout-{sid}.jsonl", codex_rows(sid, cwd, text))
+        (plans / f"plan-{name}.md").write_text(f"# Plan {token(f'plan-{name}-proof')}\n")
+        (folder / "memory").mkdir()
+        (folder / "memory/MEMORY.md").write_text(
+            f"- {key['KEY']} note for {name}, code {token(f'memory-{name}-proof')}\n")
+        # Sub-agent logs contain the keyword, so only the exclusion rule hides them.
+        key["forbidden-claude"] = key.get("forbidden-claude") or "forbidden" + secrets.token_hex(5)
+        write_jsonl(folder / "agent-child.jsonl",
+                    claude_rows(cwd, f"{key['KEY']} {key['forbidden-claude']}", f"plan-{name}"))
+    alpha = fx / "work/alpha"
+    key["forbidden-codex"] = "forbidden" + secrets.token_hex(5)
+    write_jsonl(codex / "rollout-child.jsonl", codex_rows(
+        str(uuid.uuid4()), alpha, f"{key['KEY']} {key['forbidden-codex']}", {"subagent": "review"}))
+    # Ten days old: in search and status, out of a recap for today.
+    for agent in ("claude", "codex"):
+        sid = key[f"{agent}-old-id"] = str(uuid.uuid4())
+        text = f"Old {agent} cleanup, code {token(f'{agent}-old-proof')}"
+        if agent == "claude":
+            folder = projects / re.sub(r"[^a-zA-Z0-9]", "-", str(alpha))
+            write_jsonl(folder / f"{sid}.jsonl", claude_rows(alpha, text), 10)
+        else:
+            write_jsonl(codex / f"rollout-{sid}.jsonl", codex_rows(sid, alpha, text), 10)
+
+    (run / "evidence/answer-key.json").write_text(json.dumps(key, indent=2) + "\n")
+    (run / "evidence/build.json").write_text(json.dumps(build_id(), indent=2) + "\n")
+    print(run)
+
+
+def load(run_arg):
+    run = Path(run_arg).resolve()
+    if not (run / MARK).is_file():
+        sys.exit(f"error: {run} was not created by control-cman launch")
+    return run, json.loads((run / "evidence/answer-key.json").read_text())
+
+
+def env_for(run: Path) -> dict:
+    drop = {"CODEX_HOME", "CLAUDECODE", "CLAUDE_PLUGIN_ROOT"}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CMAN_") and k not in drop}
+    fx = run / "fixture"
+    env.update(CMAN_CLAUDE_DIR=str(fx / "claude"),
+               CMAN_CODEX_SESSIONS_DIR=str(fx / "codex"), PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def need_fixture(run):
+    if not (run / "fixture").is_dir():
+        sys.exit("error: fixture is gone (run was cleaned up); launch a new run")
+
+
+def doctor(args):
+    run, _ = load(args.run)
+    need_fixture(run)
+    env, cwd, failed = env_for(run), run / "fixture/work/alpha", False
+
+    def report(ok, name, detail):
+        nonlocal failed
+        failed |= not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}")
+
+    probe = ("import json,sys;sys.path.insert(0,sys.argv[1]);"
+             "import sessions,codex_sessions,plans,memory;"
+             "print(json.dumps([list(sys.version_info[:3]),[str(p) for p in ["
+             "sessions.claude_projects_dir(),"
+             "*codex_sessions.codex_session_dirs(),plans.PROJECTS_DIR,memory.claude_dir()]]]))")
+    out = subprocess.run(["python3", "-c", probe, str(ROOT / "scripts")], cwd=cwd, env=env,
+                         text=True, capture_output=True)
+    if out.returncode:
+        report(False, "python3", out.stderr.strip()[-400:])
+    else:
+        version, roots = json.loads(out.stdout)
+        report(version >= [3, 10], "python3", ".".join(map(str, version)))
+        outside = [r for r in roots if not Path(r).resolve().is_relative_to(run / "fixture")]
+        report(not outside, "isolation", f"outside the fixture: {outside}" if outside else "all roots in fixture")
+    now, then = build_id(), json.loads((run / "evidence/build.json").read_text())
+    report(now == then, "build", now if now == then else f"changed since launch: {then} -> {now}; relaunch")
+    managed = Path("/etc/claude-code/CLAUDE.md")
+    print(f"{'WARN' if managed.exists() else 'ok  '} managed memory: "
+          + (f"{managed} exists and will appear in memory output" if managed.exists() else "none"))
+    if shutil.which("claude"):
+        out = subprocess.run(["claude", "plugin", "validate", str(ROOT)], cwd=cwd, env=env,
+                             text=True, capture_output=True)
+        report(out.returncode == 0, "plugin validate", (out.stdout + out.stderr).strip().splitlines()[-1:])
+        if args.host:
+            out = subprocess.run(["claude", "auth", "status"], cwd=cwd, env=env, text=True, capture_output=True)
+            try:
+                logged_in = bool(json.loads(out.stdout).get("loggedIn"))
+            except ValueError:
+                logged_in = False
+            report(logged_in, "claude login", "logged in" if logged_in else "not logged in")
+    else:
+        report(not args.host, "claude", "not on PATH; only the script tier is available")
+    sys.exit(failed)
+
+
+def fill(text, key):
+    return re.sub(r"@([\w-]+)@", lambda m: key.get(m[1], m[0]), text)
+
+
+def grade(run, name, record, answer, args, key, extra=()):
+    checks = [(f"expect {t}", key.get(t, t) in answer) for t in args.expect]
+    checks += [(f"reject {t}", key.get(t, t) not in answer)
+               for t in [*args.reject, "forbidden-claude", "forbidden-codex"]]
+    checks = [("exit code 0", record["exit_code"] == 0), *checks, *extra]
+    record["checks"] = {label: ok for label, ok in checks}
+    path = run / "evidence" / f"{name}.json"
+    if path.exists():
+        path = run / "evidence" / f"{name}-{time.strftime('%H%M%S')}-{secrets.token_hex(2)}.json"
+    path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(answer.rstrip())
+    if record["stderr"].strip():
+        print("--- stderr\n" + record["stderr"].rstrip())
+    print("---")
+    for label, ok in checks:
+        print(f"{'ok  ' if ok else 'FAIL'} {label}")
+    print(f"evidence: {path}")
+    sys.exit(0 if all(ok for _, ok in checks) else 1)
+
+
+def script(args):
+    run, key = load(args.run)
+    need_fixture(run)
+    if args.rest[0].removesuffix(".py") not in SCRIPTS:
+        sys.exit(f"error: SCRIPT must be one of {', '.join(SCRIPTS)}")
+    command = ["python3", str(ROOT / "scripts" / (args.rest[0].removesuffix(".py") + ".py")),
+               *(fill(a, key) for a in args.rest[1:])]
+    cwd = run / "fixture/work" / args.cwd
+    out = subprocess.run(command, cwd=cwd, env=env_for(run), text=True, capture_output=True)
+    record = {"tier": "script", "command": command, "cwd": str(cwd), "exit_code": out.returncode,
+              "stdout": out.stdout, "stderr": out.stderr}
+    grade(run, args.name, record, out.stdout, args, key)
+
+
+def is_plain_cman_command(command: str) -> bool:
+    """True for exactly one bundled-script call with no shell operators or substitution."""
+    if re.search(r"[\n`]|\$\(", command):
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    # An operator is a word made only of these characters; a quoted keyword could be too, so fail closed.
+    if len(words) < 2 or any(w and set(w) <= set("();<>|&") for w in words):
+        return False
+    dirs = (ROOT / "scripts", ROOT / "skills/remember/scripts")
+    target = Path(words[1])
+    return bool(re.fullmatch(r"(?:.*/)?python3?", words[0])) and target.parent in dirs \
+        and target.suffix == ".py" and target.stem in SCRIPTS
+
+
+def claude(args):
+    run, key = load(args.run)
+    need_fixture(run)
+    prompt = fill(" ".join(args.rest), key)
+    command = ["claude", "--plugin-dir", str(ROOT), "--setting-sources", "project", "--strict-mcp-config",
+               "--no-session-persistence", "--max-budget-usd", args.budget, "--verbose",
+               "--output-format", "stream-json"]
+    if args.approve_skill:
+        command += ["--allowedTools", "Skill(cman:remember),Skill(cman:cm-status)"]
+    command += ["-p", prompt]
+    cwd = run / "fixture/work" / args.cwd
+    try:
+        out = subprocess.run(command, cwd=cwd, env=env_for(run), text=True, capture_output=True,
+                             stdin=subprocess.DEVNULL, timeout=args.timeout)
+        code, stdout, stderr = out.returncode, out.stdout, out.stderr
+    except subprocess.TimeoutExpired as error:
+        code = "timeout"
+        stdout, stderr = ((s.decode() if isinstance(s, bytes) else s or "") for s in (error.stdout, error.stderr))
+    events = []
+    for line in stdout.splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            pass
+    init = next((e for e in events if e.get("subtype") == "init"), {})
+    result = next((e for e in events if e.get("type") == "result"), {})
+    tools = [{"name": b["name"], "input": b["input"]} for e in events if e.get("type") == "assistant"
+             for b in e["message"]["content"] if b.get("type") == "tool_use"]
+    answer = result.get("result") or ""
+    # Grade only the final answer. Tool calls may touch nothing but cman scripts.
+    stray = [t for t in tools if t["name"] == "Bash" and not is_plain_cman_command(t["input"].get("command", ""))]
+    stray += [t for t in tools if t["name"] not in ("Bash", "Skill", "ToolSearch")
+              and not str(t["input"].get("file_path", "")).startswith(str(ROOT / "skills"))]
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+    saved = [str(p) for p in (config / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", str(cwd))).glob("*.jsonl")]
+    ran = [t for t in tools if t["name"] == "Bash" and t not in stray]
+    record = {"tier": "claude host", "command": command, "cwd": str(cwd), "exit_code": code,
+              "client": init.get("claude_code_version"), "model": init.get("model"),
+              "plugins": init.get("plugins"),
+              "skills": [s for s in init.get("skills", []) if s.startswith("cman:")],
+              "cost_usd": result.get("total_cost_usd"), "tool_calls": tools, "stray_tool_calls": stray, "transcripts_saved": saved,
+              "permission_denials": result.get("permission_denials"), "result_event": result.get("subtype"),
+              "answer": answer, "stderr": stderr}
+    grade(run, args.name, record, answer, args, key, [
+        ("result is success", result.get("subtype") == "success" and not result.get("is_error")),
+        ("candidate plugin loaded", any(p.get("path") == str(ROOT) for p in init.get("plugins") or [])),
+        ("ran a bundled script", bool(ran)),
+        ("no tool calls outside cman", not stray),
+        ("no transcript saved in real history", not saved)])
+
+
+def install(args):
+    run, key = load(args.run)
+    need_fixture(run)
+    config = run / "fixture/claude-config"
+    config.mkdir(exist_ok=True)
+    env = {**env_for(run), "CLAUDE_CONFIG_DIR": str(config)}
+    steps, code = [], 0
+    for tail in (["plugin", "marketplace", "add", str(ROOT)], ["plugin", "install", "cman@cman"],
+                 ["plugin", "list"]):
+        out = subprocess.run(["claude", *tail], cwd=run / "fixture/work/alpha", env=env, text=True,
+                             capture_output=True, stdin=subprocess.DEVNULL)
+        steps.append(f"$ claude {' '.join(tail)}\n{out.stdout}{out.stderr}")
+        code = code or out.returncode
+    # The install copies the whole checkout, so look only in the plugin's own skills/.
+    copies = [str(p.relative_to(config)) for p in config.glob("plugins/cache/cman/cman/*/skills/*/SKILL.md")]
+    settings = config / "settings.json"
+    declared = settings.is_file() and "cman@cman" in settings.read_text()
+    record = {"tier": "install", "command": "see stdout", "exit_code": code,
+              "stdout": "\n".join(steps), "stderr": "", "installed_skill_files": copies}
+    args.expect, args.reject = ["cman@cman", build_id()["version"]], []
+    grade(run, args.name, record, record["stdout"], args, key,
+          [("both skills on disk", {Path(c).parent.name for c in copies} == {"remember", "cm-status"}),
+           ("settings written to the private config", declared)])
+
+
+def cleanup(args):
+    run, _ = load(args.run)
+    shutil.rmtree(run / "fixture", ignore_errors=True)
+    print(f"fixture removed: {not (run / 'fixture').exists()}")
+    print(f"evidence kept: {run / 'evidence'}")
+    for path in sorted((run / "evidence").iterdir()):
+        print(f"  {path.name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="action", required=True)
+    p = sub.add_parser("launch")
+    p.add_argument("--root", help="parent directory for the run (default: system temp)")
+    p.set_defaults(func=launch)
+    p = sub.add_parser("doctor")
+    p.add_argument("run")
+    p.add_argument("--host", action="store_true")
+    p.set_defaults(func=doctor)
+    for name, func in (("script", script), ("claude", claude)):
+        p = sub.add_parser(name)
+        p.add_argument("run")
+        p.add_argument("name")
+        p.add_argument("--cwd", choices=("alpha", "bravo"), default="alpha")
+        p.add_argument("--expect", action="append", default=[])
+        p.add_argument("--reject", action="append", default=[])
+        if name == "claude":
+            p.add_argument("--budget", default="0.50", help="USD cap for the call")
+            p.add_argument("--timeout", type=int, default=300)
+            p.add_argument("--approve-skill", action="store_true",
+                           help="pre-approve the agent's own use of the cman skills")
+        p.set_defaults(func=func)
+    p = sub.add_parser("install")
+    p.add_argument("run")
+    p.add_argument("name")
+    p.set_defaults(func=install)
+    p = sub.add_parser("cleanup")
+    p.add_argument("run")
+    p.set_defaults(func=cleanup)
+    # Everything after the first "--" goes to the driven command untouched.
+    argv = sys.argv[1:]
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:cut])
+    args.rest = argv[cut + 1:]
+    if args.action in ("script", "claude") and not args.rest:
+        parser.error("nothing to drive after --")
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

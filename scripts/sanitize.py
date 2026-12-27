@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-"""Output hardening helpers for cman CLIs/MCP tools."""
+"""Output hardening helpers for cman scripts."""
 
 from __future__ import annotations
 

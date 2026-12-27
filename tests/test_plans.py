@@ -42,5 +42,5 @@ def test_missing_plans_dir_is_not_fatal(tmp_path):
 
     assert result.returncode == 0
     assert "=== Claude Code Plans ===" in result.stdout
-    assert "No sessions found" in result.stdout
+    assert "No plans found" in result.stdout
     assert "not found" not in result.stderr

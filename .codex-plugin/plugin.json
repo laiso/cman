@@ -1,6 +1,6 @@
 {
   "name": "cman",
-  "version": "1.6.2",
+  "version": "2.0.0",
   "description": "Search and summarize local coding-agent session history.",
   "author": {
     "name": "laiso",
@@ -13,15 +13,13 @@
     "memory",
     "sessions",
     "codex",
-    "claude",
-    "pi"
+    "claude"
   ],
   "skills": "./skills/",
-  "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "cman",
     "shortDescription": "Search local coding-agent history",
-    "longDescription": "Recall past work across Codex, Claude Code, Pi, and memory files without an external database.",
+    "longDescription": "Recall past work across Codex, Claude Code, and memory files without an external database.",
     "developerName": "laiso",
     "category": "Productivity",
     "capabilities": [

@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "cman": {
-      "command": "python3",
-      "args": ["./server.py"],
-      "cwd": "."
-    }
-  }
-}
